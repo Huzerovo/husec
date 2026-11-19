@@ -1,0 +1,39 @@
+#!/bin/sh
+set -e
+
+# 专用系统用户（无登录 shell）
+if ! getent group husec >/dev/null 2>&1; then
+    addgroup --system husec
+fi
+if ! getent passwd husec >/dev/null 2>&1; then
+    adduser --system --ingroup husec --no-create-home \
+        --home /var/lib/husec --shell /usr/sbin/nologin \
+        --gecos "RemoteFIDO daemon" husec
+fi
+
+# TPM 访问（若存在 tss 组）
+if getent group tss >/dev/null 2>&1; then
+    adduser husec tss 2>/dev/null || true
+fi
+
+mkdir -p /var/lib/husec /var/log/husec /run/husec
+chown husec:husec /var/lib/husec /var/log/husec /run/husec
+chmod 0700 /var/lib/husec
+chmod 0750 /var/log/husec /run/husec
+
+if [ ! -f /etc/husec/config.yaml ]; then
+    install -m0640 -o root -g husec /usr/share/husec/config.yaml.example /etc/husec/config.yaml || true
+fi
+
+systemctl daemon-reload >/dev/null 2>&1 || true
+udevadm control --reload-rules >/dev/null 2>&1 || true
+udevadm trigger --subsystem-match=hidraw >/dev/null 2>&1 || true
+
+echo "husec 已安装。"
+echo "  1) 编辑 /etc/husec/config.yaml"
+echo "  2) systemctl enable --now husecd"
+echo "  3) husecctl status"
+echo
+echo "提示：/dev/uhid 的访问权限由 udev 规则授予 husec 组；"
+echo "      外部安全密钥的 hidraw 设备同样需要加入 husec 组。"
+exit 0

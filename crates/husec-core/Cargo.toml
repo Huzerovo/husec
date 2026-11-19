@@ -1,0 +1,46 @@
+[package]
+name = "husec-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["ffi"]
+
+[dependencies]
+base64.workspace = true
+ciborium.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+x509-parser.workspace = true
+mdns-sd.workspace = true
+quinn.workspace = true
+aes = "0.8"
+cbc = "0.1"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+ecdsa = { version = "0.16", features = ["signing", "verifying"] }
+signature = "2"
+zeroize = "1"
+aes-gcm = "0.10"
+uniffi = { version = "0.28", optional = true, features = ["cli"] }
+
+[features]
+ffi = ["dep:uniffi"]

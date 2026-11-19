@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+systemctl daemon-reload >/dev/null 2>&1 || true
+# 保留 /var/lib/husec（凭据与配对信息），仅在 purge 时提示用户手动删除。
+exit 0

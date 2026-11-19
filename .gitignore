@@ -1,0 +1,13 @@
+/target
+**/target
+*.rs.bk
+*.swp
+.DS_Store
+android/.gradle
+android/local.properties
+android/app/build
+android/build
+android/*.keystore
+android/keystore.properties
+packaging/deb/husec/DEBIAN/husec*.deb
+crates/husec-core/tests/tmp

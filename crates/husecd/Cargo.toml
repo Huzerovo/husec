@@ -1,0 +1,32 @@
+[package]
+name = "husecd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "husecd"
+path = "src/main.rs"
+
+[dependencies]
+husec-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+libc.workspace = true
+hex.workspace = true
+rand.workspace = true
+base64.workspace = true
+mdns-sd.workspace = true
+tss-esapi = { version = "7", optional = true }
+sha2 = "0.10"
+p256 = { version = "0.13", features = ["ecdsa"] }
+
+[features]
+default = ["tpm"]
+tpm = ["dep:tss-esapi"]

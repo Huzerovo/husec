@@ -1,0 +1,40 @@
+[Unit]
+Description=RemoteFIDO 设备 A 虚拟 CTAP2 认证器
+Documentation=file:/usr/share/doc/husec/README.md
+After=network-online.target systemd-udevd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/husecd --config /etc/husec/config.yaml
+User=husec
+Group=husec
+SupplementaryGroups=tss
+RuntimeDirectory=husec
+RuntimeDirectoryMode=0755
+StateDirectory=husec
+StateDirectoryMode=0700
+LogsDirectory=husec
+LogsDirectoryMode=0750
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+ReadWritePaths=/var/lib/husec /var/log/husec /run/husec
+# 需要写入 /dev/uhid 与外部 hidraw
+DeviceAllow=/dev/uhid rw
+DeviceAllow=/dev/hidraw* rw
+DeviceAllow=/dev/tpmrm0 rw
+DeviceAllow=/dev/tpm0 rw
+
+[Install]
+WantedBy=multi-user.target

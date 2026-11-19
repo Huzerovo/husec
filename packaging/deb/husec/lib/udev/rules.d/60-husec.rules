@@ -1,0 +1,8 @@
+# /dev/uhid：仅 husec 组可读写（虚拟认证器）
+KERNEL=="uhid", MODE="0660", GROUP="husec"
+
+# 外部安全密钥 hidraw：授予 husec 组读写（物理后端）
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", MODE="0640", GROUP="husec"
+
+# TPM 资源管理器
+KERNEL=="tpmrm*", MODE="0660", GROUP="tss"

@@ -1,0 +1,22 @@
+[package]
+name = "husec-b"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "husec-b"
+path = "src/main.rs"
+
+[dependencies]
+husec-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+hex.workspace = true
+rand.workspace = true
