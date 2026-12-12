@@ -88,7 +88,9 @@ impl AuthenticatorBackend for LocalBackend {
     fn get_info(&self) -> BoxFuture<'_, Result<Vec<u8>, BackendError>> {
         Box::pin(async move {
             // 走统一的 handle 路径，保证响应带有 CTAP2 状态字节
-            Ok(self.engine.handle(&[crate::ctap::status::cmd::GET_INFO], &self.ctx()))
+            Ok(self
+                .engine
+                .handle(&[crate::ctap::status::cmd::GET_INFO], &self.ctx()))
         })
     }
 

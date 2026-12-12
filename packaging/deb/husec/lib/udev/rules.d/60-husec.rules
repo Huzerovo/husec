@@ -1,7 +1,10 @@
-# /dev/uhid：仅 husec 组可读写（虚拟认证器）
-KERNEL=="uhid", MODE="0660", GROUP="husec"
+# /dev/uhid：使用系统已有的 input 组（不新增用户/组）
+KERNEL=="uhid", MODE="0660", GROUP="input"
 
-# 外部安全密钥 hidraw：授予 husec 组读写（物理后端）
+# 虚拟认证器的 hidraw：通过 systemd-logind ACL 授予当前登录会话（浏览器/工具）
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0002", TAG+="uaccess"
+
+# 外部安全密钥 hidraw（物理后端）
 SUBSYSTEM=="hidraw", KERNEL=="hidraw*", MODE="0640", GROUP="husec"
 
 # TPM 资源管理器

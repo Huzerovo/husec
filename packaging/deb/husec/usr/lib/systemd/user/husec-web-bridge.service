@@ -1,0 +1,21 @@
+[Unit]
+Description=RemoteFIDO 网络桥（普通用户，经 input 组与 husecd 交互）
+Documentation=file:/usr/share/doc/husec/README.md
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/husec-web-bridge \
+    --socket /run/husec/web-bridge.sock \
+    --identity /var/lib/husec/identity.pem
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadOnlyPaths=/var/lib/husec/identity.pem
+
+[Install]
+WantedBy=default.target

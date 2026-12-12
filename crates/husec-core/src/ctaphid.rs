@@ -197,16 +197,10 @@ impl Assembler {
 
         // 续包
         let Some(active) = self.cid else {
-            return Push::InvalidSequence {
-                cid,
-                expected: 0,
-            };
+            return Push::InvalidSequence { cid, expected: 0 };
         };
         if active != cid {
-            return Push::InvalidSequence {
-                cid,
-                expected: 0,
-            };
+            return Push::InvalidSequence { cid, expected: 0 };
         }
         if head != self.next_seq {
             self.reset();

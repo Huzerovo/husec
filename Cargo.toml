@@ -4,14 +4,14 @@ members = [
     "crates/husec-core",
     "crates/husecd",
     "crates/husecctl",
-    "crates/husec-b",
+    "crates/husec-remote",
+    "crates/husec-web-bridge",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.80"
 
 [workspace.dependencies]
 husec-core = { path = "crates/husec-core" }
@@ -39,7 +39,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.16"
 
 [profile.release]

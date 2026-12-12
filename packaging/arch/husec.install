@@ -1,0 +1,40 @@
+post_install() {
+    systemd-sysusers husec.conf
+    systemd-tmpfiles --create husec.conf
+    chown root:husec /etc/husec/config.yaml /etc/husec/remote.yaml 2>/dev/null || true
+
+    systemctl daemon-reload
+    udevadm control --reload-rules
+    udevadm trigger --subsystem-match=misc
+    udevadm trigger --subsystem-match=hidraw
+
+    if ! getent group input >/dev/null 2>&1; then
+        echo "警告：系统缺少 input 组；/dev/uhid 与 husec-web-bridge 的权限模型将不可用。"
+    fi
+
+    cat <<'EOF'
+
+husec 已安装。启用顺序：
+
+  1) 编辑配置：            /etc/husec/config.yaml
+  2) 启动守护进程（root）： systemctl enable --now husecd
+  3) 启动网络桥（普通用户）： systemctl --user enable --now husec-web-bridge
+  4) 检查状态：            husecctl status
+
+说明：
+  - 网络桥以当前桌面用户运行，需要该用户在 input 组中；
+  - /dev/uhid 的权限由 udev 规则授予 input 组，不新增用户或组；
+  - TPM 不可用时默认回退到文件后端，回退后请运行：husecctl confirm-backend。
+EOF
+}
+
+post_upgrade() {
+    post_install
+}
+
+post_remove() {
+    systemctl daemon-reload
+    udevadm control --reload-rules
+    udevadm trigger --subsystem-match=misc
+    udevadm trigger --subsystem-match=hidraw
+}

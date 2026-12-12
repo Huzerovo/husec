@@ -7,9 +7,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/husecd --config /etc/husec/config.yaml
-User=husec
-Group=husec
-SupplementaryGroups=tss
+# 需求：守护进程可以使用 root 权限；网络侧已拆到用户级 husec-web-bridge。
+User=root
+Group=root
 RuntimeDirectory=husec
 RuntimeDirectoryMode=0755
 StateDirectory=husec

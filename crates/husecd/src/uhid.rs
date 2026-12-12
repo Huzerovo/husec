@@ -2,31 +2,22 @@
 //!
 //! 通过内核 `uhid` 创建标准 FIDO HID 设备（用法页 `0xF1D0`），
 //! 浏览器与 libfido2 会把它当作真实安全密钥（表现为 `/dev/hidrawN`）。
+//!
+//! 事件的字节布局由 `uhid-virt` 的安全编解码器处理；本模块只负责设备参数、
+//! 事件语义映射，以及与既有 `hid.rs` 的 64 字节报文对接。
 
 use std::fs::{File, OpenOptions};
-use std::sync::Arc;
 use std::io::{self, Read, Write};
-use std::os::unix::io::AsRawFd;
 
-pub const UHID_DESTROY: u32 = 0x01;
-pub const UHID_START: u32 = 0x02;
-pub const UHID_STOP: u32 = 0x03;
-pub const UHID_OPEN: u32 = 0x04;
-pub const UHID_CLOSE: u32 = 0x05;
-pub const UHID_OUTPUT: u32 = 0x06;
-pub const UHID_GET_REPORT: u32 = 0x09;
-pub const UHID_GET_REPORT_REPLY: u32 = 0x0a;
-pub const UHID_CREATE2: u32 = 0x0b;
-pub const UHID_INPUT2: u32 = 0x0c;
-pub const UHID_SET_REPORT: u32 = 0x0d;
+use uhid_virt::{
+    Bus, CreateParams, InputEvent, OutputEvent, ReportType, StreamError, UHID_EVENT_SIZE,
+};
 
-pub const BUS_USB: u16 = 0x03;
 /// 自用 VID/PID：物理后端据此排除自身，避免回环。
 pub const HUSEC_VID: u16 = 0x1209;
 pub const HUSEC_PID: u16 = 0x0002;
 pub const DEVICE_NAME: &str = "husec-virtual-authenticator";
 
-const EVENT_SIZE: usize = 4380;
 const REPORT_SIZE: usize = 64;
 
 /// FIDO HID 报告描述符（64 字节输入/输出）。
@@ -56,144 +47,163 @@ pub enum UhidEvent {
     Open,
     Close,
     Output(Vec<u8>),
-    GetReport { id: u32, rnum: u8, rtype: u8 },
-    SetReport { id: u32, rnum: u8, rtype: u8, data: Vec<u8> },
+    GetReport {
+        id: u32,
+        rnum: u8,
+        rtype: u8,
+    },
+    SetReport {
+        id: u32,
+        rnum: u8,
+        rtype: u8,
+        data: Vec<u8>,
+    },
     Destroy,
-    Other(u32),
 }
 
 pub struct UhidDevice {
-    file: Arc<File>,
+    file: File,
     pub path: String,
 }
 
 impl UhidDevice {
     pub fn create(path: &str) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let dev = Self {
-            file: Arc::new(file),
+        let mut dev = Self {
+            file,
             path: path.to_string(),
         };
-        dev.send_create()?;
+        dev.send_event(InputEvent::Create(CreateParams {
+            name: DEVICE_NAME.to_string(),
+            phys: "husec/virtual".to_string(),
+            uniq: "husec-virtual-0001".to_string(),
+            bus: Bus::USB,
+            vendor: HUSEC_VID as u32,
+            product: HUSEC_PID as u32,
+            version: 1,
+            country: 0,
+            rd_data: REPORT_DESCRIPTOR.to_vec(),
+        }))?;
         Ok(dev)
-    }
-
-    fn send_create(&self) -> io::Result<()> {
-        let mut buf = vec![0u8; EVENT_SIZE];
-        buf[0..4].copy_from_slice(&UHID_CREATE2.to_ne_bytes());
-        let union_off = 4usize;
-        // name[128]
-        let name = DEVICE_NAME.as_bytes();
-        let n = name.len().min(127);
-        buf[union_off..union_off + n].copy_from_slice(&name[..n]);
-        // phys[64] @ +128, uniq[64] @ +192 — 置零
-        let rd_size_off = union_off + 256;
-        buf[rd_size_off..rd_size_off + 2]
-            .copy_from_slice(&(REPORT_DESCRIPTOR.len() as u16).to_ne_bytes());
-        let bus_off = union_off + 258;
-        buf[bus_off..bus_off + 2].copy_from_slice(&BUS_USB.to_ne_bytes());
-        let vendor_off = union_off + 260;
-        buf[vendor_off..vendor_off + 4].copy_from_slice(&(HUSEC_VID as u32).to_ne_bytes());
-        let product_off = union_off + 264;
-        buf[product_off..product_off + 4].copy_from_slice(&(HUSEC_PID as u32).to_ne_bytes());
-        let version_off = union_off + 268;
-        buf[version_off..version_off + 4].copy_from_slice(&1u32.to_ne_bytes());
-        let country_off = union_off + 272;
-        buf[country_off..country_off + 4].copy_from_slice(&0u32.to_ne_bytes());
-        let rd_off = union_off + 276;
-        buf[rd_off..rd_off + REPORT_DESCRIPTOR.len()].copy_from_slice(&REPORT_DESCRIPTOR);
-
-        let mut f: &File = &self.file;
-        f.write_all(&buf)?;
-        Ok(())
     }
 
     /// 向浏览器发送一个 64 字节输入报告。
     pub fn send_input(&self, report: &[u8]) -> io::Result<()> {
-        let mut buf = vec![0u8; EVENT_SIZE];
-        buf[0..4].copy_from_slice(&UHID_INPUT2.to_ne_bytes());
-        let size_off = 4usize;
         let n = report.len().min(REPORT_SIZE);
-        buf[size_off..size_off + 2].copy_from_slice(&(n as u16).to_ne_bytes());
-        buf[size_off + 2..size_off + 2 + n].copy_from_slice(&report[..n]);
-        let mut f: &File = &self.file;
-        f.write_all(&buf)
+        // 无 report ID：内核直接使用 64 字节报文。
+        let event: [u8; UHID_EVENT_SIZE] = InputEvent::Input { data: &report[..n] }.into();
+        (&self.file).write_all(&event)
     }
 
     pub fn reply_get_report(&self, id: u32, data: &[u8]) -> io::Result<()> {
-        let mut buf = vec![0u8; EVENT_SIZE];
-        buf[0..4].copy_from_slice(&UHID_GET_REPORT_REPLY.to_ne_bytes());
-        buf[4..8].copy_from_slice(&id.to_ne_bytes());
-        buf[8..10].copy_from_slice(&0u16.to_ne_bytes()); // err
-        buf[10..12].copy_from_slice(&(data.len() as u16).to_ne_bytes());
-        buf[12..12 + data.len()].copy_from_slice(data);
-        let mut f: &File = &self.file;
-        f.write_all(&buf)
+        let event: [u8; UHID_EVENT_SIZE] = InputEvent::GetReportReply {
+            id,
+            err: 0,
+            data: data.to_vec(),
+        }
+        .into();
+        (&self.file).write_all(&event)
     }
 
+    /// 阻塞等待一个内核事件（读取线程专用）。
     pub fn read_event(&self) -> io::Result<Option<UhidEvent>> {
-        let mut buf = vec![0u8; EVENT_SIZE];
-        let mut file: &File = &self.file;
-        let n = match file.read(&mut buf) {
-            Ok(n) => n,
+        let mut buf = [0u8; UHID_EVENT_SIZE];
+        let mut file = &self.file;
+        match file.read_exact(&mut buf) {
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(None),
             Err(e) => return Err(e),
-        };
-        if n < 4 {
-            return Ok(None);
         }
-        let typ = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        let ev = match typ {
-            UHID_START => UhidEvent::Start,
-            UHID_STOP => UhidEvent::Stop,
-            UHID_OPEN => UhidEvent::Open,
-            UHID_CLOSE => UhidEvent::Close,
-            UHID_DESTROY => UhidEvent::Destroy,
-            UHID_OUTPUT => {
-                let raw_size = u16::from_ne_bytes([buf[4 + 4096], buf[5 + 4096]]) as usize;
-                let size = raw_size.min(4096);
-                // hidraw 客户端可能写入 65 字节（首字节为 report id 0），需要剥离。
-                let data = if size > REPORT_SIZE {
-                    buf[4 + (size - REPORT_SIZE)..4 + size].to_vec()
-                } else {
-                    buf[4..4 + size].to_vec()
-                };
-                UhidEvent::Output(data)
-            }
-            UHID_GET_REPORT => {
-                let id = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                UhidEvent::GetReport {
-                    id,
-                    rnum: buf[8],
-                    rtype: buf[9],
-                }
-            }
-            UHID_SET_REPORT => {
-                let id = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                let size = u16::from_ne_bytes([buf[10], buf[11]]) as usize;
-                let size = size.min(4096);
-                UhidEvent::SetReport {
-                    id,
-                    rnum: buf[8],
-                    rtype: buf[9],
-                    data: buf[12..12 + size].to_vec(),
-                }
-            }
-            other => UhidEvent::Other(other),
-        };
-        Ok(Some(ev))
+        match OutputEvent::try_from(buf) {
+            Ok(ev) => Ok(Some(map_event(ev))),
+            // 新内核事件类型：忽略，继续处理后续事件。
+            Err(StreamError::UnknownEventType(_)) => Ok(None),
+            Err(StreamError::Io(e)) => Err(e),
+        }
     }
 
-    pub fn fd(&self) -> i32 {
-        self.file.as_raw_fd()
+    fn send_event(&mut self, event: InputEvent<'_>) -> io::Result<()> {
+        let bytes: [u8; UHID_EVENT_SIZE] = event.into();
+        self.file.write_all(&bytes)
     }
 }
 
 impl Drop for UhidDevice {
     fn drop(&mut self) {
-        let mut buf = vec![0u8; EVENT_SIZE];
-        buf[0..4].copy_from_slice(&UHID_DESTROY.to_ne_bytes());
-        let mut f: &File = &self.file;
-        let _ = f.write_all(&buf);
+        let _ = self.send_event(InputEvent::Destroy);
+    }
+}
+
+fn map_event(ev: OutputEvent) -> UhidEvent {
+    match ev {
+        OutputEvent::Start { .. } => UhidEvent::Start,
+        OutputEvent::Stop => UhidEvent::Stop,
+        OutputEvent::Open => UhidEvent::Open,
+        OutputEvent::Close => UhidEvent::Close,
+        OutputEvent::Output { data } => UhidEvent::Output(normalize_output(data)),
+        OutputEvent::GetReport {
+            id,
+            report_number,
+            report_type,
+        } => UhidEvent::GetReport {
+            id,
+            rnum: report_number,
+            rtype: report_type_code(report_type),
+        },
+        OutputEvent::SetReport {
+            id,
+            report_number,
+            report_type,
+            data,
+        } => UhidEvent::SetReport {
+            id,
+            rnum: report_number,
+            rtype: report_type_code(report_type),
+            data,
+        },
+    }
+}
+
+/// hidraw 客户端可能写入 65 字节（首字节为 report id 0），统一裁成 64 字节报文。
+fn normalize_output(data: Vec<u8>) -> Vec<u8> {
+    if data.len() > REPORT_SIZE {
+        data[data.len() - REPORT_SIZE..].to_vec()
+    } else {
+        data
+    }
+}
+
+/// 还原内核 `hid_report_type` 数值（HID_INPUT=0 / HID_OUTPUT=1 / HID_FEATURE=2）。
+///
+/// 注意：`uhid-virt` 内部用 `transmute` 把内核 rtype 转成 `ReportType`，
+/// 其枚举判别值（Feature=0 / Output=1 / Input=2）与内核顺序并不一致，
+/// 因此这里按变体反推内核值，而不是直接使用判别值。
+fn report_type_code(t: ReportType) -> u8 {
+    match t {
+        ReportType::Feature => 0,
+        ReportType::Output => 1,
+        ReportType::Input => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 报告描述符必须是 FIDO 用法页，且以 Collection 开始、End Collection 结束。
+    #[test]
+    fn fido_report_descriptor_shape() {
+        assert_eq!(&REPORT_DESCRIPTOR[0..3], &[0x06, 0xD0, 0xF1]);
+        assert_eq!(REPORT_DESCRIPTOR[3], 0x09);
+        assert_eq!(REPORT_DESCRIPTOR[4], 0x01);
+        assert_eq!(*REPORT_DESCRIPTOR.last().unwrap(), 0xC0);
+    }
+
+    #[test]
+    fn output_report_with_id_is_trimmed() {
+        let mut data = vec![0u8];
+        data.extend_from_slice(&[7u8; 64]);
+        let out = normalize_output(data);
+        assert_eq!(out, vec![7u8; 64]);
     }
 }

@@ -37,15 +37,15 @@ enum Cmd {
     Peers,
     /// 撤销配对
     Revoke { peer_id: String },
-    /// 与设备 B 配对（6 位码显示在 B 上）
+    /// 与远程认证端配对（6 位码显示在远程端上）
     Pair {
         #[arg(long)]
         endpoint: String,
         #[arg(long)]
         code: Option<String>,
-        #[arg(long, default_value = "device-b")]
+        #[arg(long, default_value = "remote")]
         peer_id: String,
-        #[arg(long, default_value = "设备 B")]
+        #[arg(long, default_value = "远程认证器")]
         label: String,
     },
     /// 处理本地待审批请求
@@ -64,6 +64,8 @@ enum Cmd {
     },
     /// 列出系统中的物理安全密钥
     Devices,
+    /// 确认接受 TPM→文件后端的自动降级
+    ConfirmBackend,
     /// 发送原始 JSON 请求（调试用）
     Raw { json: String },
 }
@@ -87,7 +89,9 @@ enum ApproveAction {
         #[arg(long)]
         pin: Option<String>,
     },
-    Deny { id: u64 },
+    Deny {
+        id: u64,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -169,7 +173,7 @@ fn build_request(cli: &Cli) -> Result<Value, String> {
             let code = match code {
                 Some(c) => c.clone(),
                 None => {
-                    eprint!("请输入设备 B 上显示的 6 位配对码：");
+                    eprint!("请输入远程认证端上显示的 6 位配对码：");
                     std::io::stderr().flush().ok();
                     let mut line = String::new();
                     std::io::stdin()
@@ -196,6 +200,7 @@ fn build_request(cli: &Cli) -> Result<Value, String> {
             AuditAction::Tail { lines } => json!({"cmd": "audit_tail", "n": lines}),
         },
         Cmd::Devices => json!({"cmd": "devices"}),
+        Cmd::ConfirmBackend => json!({"cmd": "confirm_backend"}),
         Cmd::Raw { json } => serde_json::from_str(json).map_err(|e| format!("JSON 非法: {e}"))?,
     })
 }
@@ -230,7 +235,50 @@ fn render(cmd: &Cmd, resp: &Value) {
             );
             println!("  已配对设备    : {}", s(resp, "pairings"));
             println!("  远程会话      : {}", s(resp, "remote_session"));
+            println!(
+                "  Web 网络桥    : {}",
+                if resp
+                    .get("web_bridge_connected")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    "已连接"
+                } else {
+                    "未连接（systemctl --user start husec-web-bridge）"
+                }
+            );
             println!("  本机指纹      : {}", s(resp, "identity_fp"));
+            let store = s(resp, "software_key_store");
+            let fallback = resp
+                .get("file_backend_fallback")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!(
+                "  软件密钥库    : {}{}",
+                store,
+                if fallback {
+                    "（TPM 不可用，已自动降级）"
+                } else {
+                    ""
+                }
+            );
+            println!(
+                "  UV 方式       : {}",
+                if store == "file" {
+                    "本地审批（无需 PIN）"
+                } else {
+                    "软件 PIN"
+                }
+            );
+            if resp
+                .get("file_backend_needs_confirmation")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                println!();
+                println!("  !! 已回退到文件后端，尚未确认。");
+                println!("     请运行：husecctl confirm-backend");
+            }
             if let Some(p) = resp.get("pending_approvals").and_then(|v| v.as_array()) {
                 if !p.is_empty() {
                     println!("  待审批        : {} 条（husecctl approve list）", p.len());
@@ -263,7 +311,10 @@ fn render(cmd: &Cmd, resp: &Value) {
                 println!("尚无已配对设备。使用 husecctl pair --endpoint quic://<B>:8443 配对。");
                 return;
             }
-            println!("{:<20} {:<18} {:<20} {:<12}", "PEER ID", "标签", "指纹(前16)", "授权");
+            println!(
+                "{:<20} {:<18} {:<20} {:<12}",
+                "PEER ID", "标签", "指纹(前16)", "授权"
+            );
             for p in peers {
                 println!(
                     "{:<20} {:<18} {:<20} {:<12}",
@@ -273,6 +324,16 @@ fn render(cmd: &Cmd, resp: &Value) {
                     s(p, "approval_default")
                 );
             }
+        }
+        Cmd::Approve {
+            action: ApproveAction::Allow { id, .. },
+        } => {
+            println!("已允许审批 ID={id}。");
+        }
+        Cmd::Approve {
+            action: ApproveAction::Deny { id },
+        } => {
+            println!("已拒绝审批 ID={id}。");
         }
         Cmd::Approve { .. } => {
             let empty = vec![];
@@ -290,11 +351,14 @@ fn render(cmd: &Cmd, resp: &Value) {
                     s(p, "id"),
                     s(p, "rp_id"),
                     s(p, "operation"),
-                    p.get("uv_required").and_then(|v| v.as_bool()).unwrap_or(false)
+                    p.get("uv_required")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
                 );
             }
             println!("\n允许：husecctl approve allow <ID> [--pin <软件PIN>]");
             println!("拒绝：husecctl approve deny <ID>");
+            println!("file 后端的 UV 请求无需 --pin；TPM 后端仍需软件 PIN。");
         }
         Cmd::Discovery => {
             let empty = vec![];
@@ -306,7 +370,7 @@ fn render(cmd: &Cmd, resp: &Value) {
                 println!("未发现候选设备（mDNS 仅用于发现，必须配对后才可信任）。");
                 return;
             }
-            println!("{:<32} {:<28} {:<6} {}", "实例", "主机", "端口", "版本");
+            println!("{:<32} {:<28} {:<6} 版本", "实例", "主机", "端口");
             for c in list {
                 println!(
                     "{:<32} {:<28} {:<6} {}",
@@ -349,12 +413,15 @@ fn render(cmd: &Cmd, resp: &Value) {
         }
         Cmd::Devices => {
             let empty = vec![];
-            let list = resp.get("devices").and_then(|v| v.as_array()).unwrap_or(&empty);
+            let list = resp
+                .get("devices")
+                .and_then(|v| v.as_array())
+                .unwrap_or(&empty);
             if list.is_empty() {
                 println!("未发现物理安全密钥。");
                 return;
             }
-            println!("{:<20} {:<12} {}", "路径", "VID:PID", "名称");
+            println!("{:<20} {:<12} 名称", "路径", "VID:PID");
             for d in list {
                 println!(
                     "{:<20} {:04x}:{:04x}  {}",
@@ -365,6 +432,10 @@ fn render(cmd: &Cmd, resp: &Value) {
                 );
             }
         }
+        Cmd::ConfirmBackend => match resp.get("note").and_then(|v| v.as_str()) {
+            Some(note) => println!("{note}"),
+            None => println!("已确认文件后端降级。"),
+        },
         Cmd::Audit { .. } => {
             if let Some(lines) = resp.get("lines").and_then(|v| v.as_array()) {
                 for l in lines {

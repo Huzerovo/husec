@@ -1,0 +1,29 @@
+# RemoteFIDO 远程认证端配置（Linux 调试版）
+version: 1
+listen: "0.0.0.0:8443"
+identity: "/var/lib/husec-remote/identity.pem"
+max_frame_payload: 32768
+idle_timeout_s: 300
+
+approval:
+  mode: "per_request"
+  show_rp_id: true
+  timeout_s: 60
+  remember_ttl_s: 86400
+
+backends:
+  software:
+    enabled: true
+    key_store: "os_keychain"
+  hardware:
+    enabled: false
+
+discovery:
+  mdns_enabled: true
+  service_type: "_remotefido._tcp.local."
+
+storage:
+  state_dir: "/var/lib/husec-remote"
+  audit_dir: "/var/log/husec-remote"
+  audit_retention_days: 90
+  audit_max_bytes: 20971520

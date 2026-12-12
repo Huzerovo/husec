@@ -1,6 +1,11 @@
 //! husecd：设备 A 守护进程。
+//!
+//! 部分设备、审批和发现接口由运行时配置或后续 IPC 路径调用；在没有
+//! 对应平台能力的构建中它们会保持未使用，不能因此被误删。
+#![allow(dead_code)]
 
 mod backends;
+mod bridge;
 mod daemon;
 mod discovery;
 mod hid;
@@ -18,7 +23,7 @@ use clap::Parser;
 use husec_core::audit::AuditLog;
 use husec_core::authn::EngineConfig;
 use husec_core::backend::AuthenticatorBackend;
-use husec_core::config::AConfig;
+use husec_core::config::Config;
 use husec_core::policy::{BackendKind, PolicyEngine};
 use husec_core::store::AppStore;
 use husec_core::transport::Identity;
@@ -71,8 +76,7 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
 
-    let cfg = husec_core::config::load_a(&cli.config)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let cfg = husec_core::config::load(&cli.config).map_err(|e| anyhow::anyhow!("{e}"))?;
     if cli.check_config {
         println!("配置合法：{}", cli.config.display());
         return Ok(());
@@ -85,38 +89,39 @@ fn main() -> anyhow::Result<()> {
     rt.block_on(run(cli, cfg))
 }
 
-async fn run(cli: Cli, mut cfg: AConfig) -> anyhow::Result<()> {
+async fn run(cli: Cli, cfg: Config) -> anyhow::Result<()> {
     let state_dir = cli
         .state_dir
         .clone()
-        .unwrap_or_else(|| PathBuf::from(&cfg.device_a.storage.state_dir));
+        .unwrap_or_else(|| PathBuf::from(&cfg.storage.state_dir));
     std::fs::create_dir_all(&state_dir).context("创建状态目录失败")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
     }
-    let audit_dir = PathBuf::from(&cfg.device_a.storage.audit_dir);
+    let audit_dir = PathBuf::from(&cfg.storage.audit_dir);
     std::fs::create_dir_all(&audit_dir).context("创建审计目录失败")?;
 
     let audit = Arc::new(
         AuditLog::open(
             &audit_dir,
-            cfg.device_a.storage.audit_max_bytes,
-            cfg.device_a.storage.audit_retention_days,
+            cfg.storage.audit_max_bytes,
+            cfg.storage.audit_retention_days,
         )
         .map_err(|e| anyhow::anyhow!(e))?,
     );
 
-    let identity = Arc::new(
-        Identity::load_or_create(&state_dir.join("identity.pem")).map_err(|e| anyhow::anyhow!(e))?,
-    );
+    let identity_path = state_dir.join("identity.pem");
+    let identity =
+        Arc::new(Identity::load_or_create(&identity_path).map_err(|e| anyhow::anyhow!(e))?);
+    // root 运行时把身份私钥交给 input 组只读，供用户级 web-bridge 建立 TLS 客户端身份。
+    harden_identity(&identity_path);
     let my_fp = identity.fingerprint().unwrap_or([0u8; 32]);
     tracing::info!(fp = %hex::encode(my_fp), "设备身份已就绪");
 
-    let app_store = Arc::new(
-        AppStore::open(&state_dir.join("husec.db")).map_err(|e| anyhow::anyhow!(e))?,
-    );
+    let app_store =
+        Arc::new(AppStore::open(&state_dir.join("husec.db")).map_err(|e| anyhow::anyhow!(e))?);
 
     // 软件后端引擎
     let engine_cfg = EngineConfig {
@@ -127,24 +132,36 @@ async fn run(cli: Cli, mut cfg: AConfig) -> anyhow::Result<()> {
         },
         rk_enabled: true,
         uv_enabled: true,
-        transports: cfg.device_a.virtual_authenticator.transports.clone(),
+        transports: cfg.virtual_authenticator.transports.clone(),
         max_credentials: 100,
         require_uv_for_rk: false,
     };
-    let engine = backends::sw::build_engine(
+    let (engine, key_store) = backends::sw::build_engine(
         engine_cfg,
-        &cfg.device_a.software,
+        &cfg.software,
         &state_dir.join("authn.db"),
         &state_dir,
     )
     .map_err(|e| anyhow::anyhow!(e))?;
-    tracing::info!("软件后端已就绪");
+    tracing::info!(
+        key_store = %key_store.effective,
+        fallback = key_store.fallback,
+        "软件后端已就绪"
+    );
+
+    // 文件后端回退需要用户显式确认（确认状态持久化在应用库中）。
+    let backend_confirmed = app_store
+        .get_setting("file_backend_confirmed")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    if key_store.fallback && !backend_confirmed {
+        tracing::warn!("检测到 TPM→文件后端自动降级且尚未确认；请运行 `husecctl confirm-backend`");
+    }
 
     // 策略引擎
-    let policy = Arc::new(PolicyEngine::new(
-        cfg.device_a.policy.clone(),
-        cfg.device_a.active_backend,
-    ));
+    let policy = Arc::new(PolicyEngine::new(cfg.policy.clone(), cfg.active_backend));
 
     // 后端集合
     let mut backends: HashMap<BackendKind, Arc<dyn AuthenticatorBackend>> = HashMap::new();
@@ -154,11 +171,25 @@ async fn run(cli: Cli, mut cfg: AConfig) -> anyhow::Result<()> {
     );
     backends.insert(BackendKind::Hardware, Arc::new(HardwareBackend::new()));
 
+    // 用户级 web-bridge 的本地 socket（守护进程只做本地 RPC，不做网络解析）
+    let bridge_path = std::path::Path::new(&cfg.tunnel.bridge_socket);
+    let bridge = match bridge::BridgeServer::bind(bridge_path).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                socket = %bridge_path.display(),
+                "无法监听 web-bridge socket；远程后端不可用"
+            );
+            bridge::BridgeServer::disabled(bridge_path)
+        }
+    };
+
     // 远程后端（取首个手动对端）
     let mut remote_backend: Option<Arc<RemoteBackend>> = None;
-    if let Some(peer) = cfg.device_a.manual_peers.first().cloned() {
+    if let Some(peer) = cfg.manual_peers.first().cloned() {
         match husec_core::transport::parse_endpoint(&peer.endpoint) {
-            Ok((_host, addr)) => {
+            Ok((_host, _addr)) => {
                 let fp = peer.fingerprint().or_else(|| {
                     app_store
                         .get_pairing(&peer.id)
@@ -167,13 +198,13 @@ async fn run(cli: Cli, mut cfg: AConfig) -> anyhow::Result<()> {
                         .and_then(|p| husec_core::pairing::parse_fingerprint(&p.spki_sha256))
                 });
                 let rb = Arc::new(RemoteBackend::new(
-                    identity.clone(),
-                    addr,
+                    bridge.clone(),
+                    peer.endpoint.clone(),
                     peer.id.clone(),
                     fp,
-                    cfg.device_a.tunnel.max_frame_payload,
-                    std::time::Duration::from_secs(cfg.device_a.tunnel.connect_timeout_s),
-                    std::time::Duration::from_secs(cfg.device_a.tunnel.approval_timeout_s + 10),
+                    cfg.tunnel.max_frame_payload,
+                    std::time::Duration::from_secs(cfg.tunnel.connect_timeout_s),
+                    std::time::Duration::from_secs(cfg.tunnel.approval_timeout_s + 10),
                 ));
                 backends.insert(BackendKind::Remote, rb.clone());
                 remote_backend = Some(rb);
@@ -187,10 +218,10 @@ async fn run(cli: Cli, mut cfg: AConfig) -> anyhow::Result<()> {
 
     // 审批通道
     let hub = Arc::new(ApprovalHub::new());
-    let approver: Arc<dyn LocalApprover> = if cfg.device_a.approval.auto_approve {
+    let approver: Arc<dyn LocalApprover> = if cfg.approval.auto_approve {
         tracing::warn!("已启用 auto_approve：本地审批被跳过，仅限研发环境");
         Arc::new(AutoApprover {
-            uv: cfg.device_a.approval.auto_approve_uv,
+            uv: cfg.approval.auto_approve_uv,
         })
     } else {
         hub.clone()
@@ -205,19 +236,21 @@ async fn run(cli: Cli, mut cfg: AConfig) -> anyhow::Result<()> {
         audit.clone(),
         approver,
         Some(input_tx.clone()),
-        cfg.device_a.virtual_authenticator.approval_keepalive_ms,
+        cfg.virtual_authenticator.approval_keepalive_ms,
+        // file 后端：UV 由本地审批完成，不要求用户设置/输入 PIN。
+        key_store.effective == "file",
     ));
 
     let discovery = Arc::new(Discovery::start(
-        &cfg.device_a.discovery.service_type,
-        cfg.device_a.discovery.mdns_enabled,
+        &cfg.discovery.service_type,
+        cfg.discovery.mdns_enabled,
     ));
 
     // 虚拟 HID 设备
     let uhid_path = cli
         .uhid
         .clone()
-        .unwrap_or_else(|| cfg.device_a.virtual_authenticator.uhid_path.clone());
+        .unwrap_or_else(|| cfg.virtual_authenticator.uhid_path.clone());
     let device = match UhidDevice::create(&uhid_path) {
         Ok(d) => {
             tracing::info!(path = %uhid_path, "虚拟 CTAP2 认证器已创建（/dev/hidrawN）");
@@ -241,8 +274,12 @@ async fn run(cli: Cli, mut cfg: AConfig) -> anyhow::Result<()> {
         discovery: discovery.clone(),
         input_tx: input_tx.clone(),
         remote: remote_backend,
+        bridge: bridge.clone(),
         started: Instant::now(),
         uhid_ready: device.is_some(),
+        software_key_store: key_store.effective.clone(),
+        file_backend_fallback: key_store.fallback,
+        file_backend_confirmed: std::sync::atomic::AtomicBool::new(backend_confirmed),
     });
 
     // 浏览器 → 守护进程 报告通道
@@ -268,6 +305,13 @@ async fn run(cli: Cli, mut cfg: AConfig) -> anyhow::Result<()> {
         let rtx = report_tx.clone();
         std::thread::spawn(move || loop {
             match dev_r.read_event() {
+                // ADD_NOTE 的最小验证闭环：日志必须出现 UHID_START。
+                Ok(Some(UhidEvent::Start)) => {
+                    tracing::info!(path = %uhid_path, "UHID_START：虚拟 HID 设备已被内核启动");
+                }
+                Ok(Some(UhidEvent::Open)) => tracing::info!("UHID_OPEN：设备已被客户端打开"),
+                Ok(Some(UhidEvent::Close)) => tracing::info!("UHID_CLOSE：客户端已关闭"),
+                Ok(Some(UhidEvent::Stop)) => tracing::warn!("UHID_STOP：设备被内核停止"),
                 Ok(Some(UhidEvent::Output(data))) => {
                     let mut report = [0u8; 64];
                     let n = data.len().min(64);
@@ -339,13 +383,42 @@ async fn run(cli: Cli, mut cfg: AConfig) -> anyhow::Result<()> {
     println!(
         "husecd 已启动：后端={}，虚拟认证器={}，控制面={}",
         policy.active().name(),
-        if device.is_some() { "已启用" } else { "不可用" },
+        if device.is_some() {
+            "已启用"
+        } else {
+            "不可用"
+        },
         cli.socket.display()
     );
 
     tokio::signal::ctrl_c().await.ok();
     tracing::info!("收到退出信号，正在关闭");
-    audit.write(&husec_core::audit::AuditEvent::new("local", "daemon_stop", "ok"));
+    audit.write(&husec_core::audit::AuditEvent::new(
+        "local",
+        "daemon_stop",
+        "ok",
+    ));
     discovery.shutdown();
     Ok(())
 }
+
+/// 身份私钥权限：
+/// - root 运行时设为 `0640 root:input`，供用户级 `husec-web-bridge` 读取；
+/// - 非 root 运行时仅 `0600`。
+#[cfg(unix)]
+fn harden_identity(path: &std::path::Path) {
+    use std::os::unix::fs::{chown, PermissionsExt};
+
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if is_root {
+        if let Some(gid) = crate::bridge::group_gid("input") {
+            let _ = chown(path, None, Some(gid));
+        }
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640));
+    } else {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(not(unix))]
+fn harden_identity(_path: &std::path::Path) {}

@@ -3,8 +3,8 @@
 use husec_core::crypto;
 use husec_core::ctap::cbor;
 use husec_core::error::TunnelError;
-use husec_core::proto::frame::{Frame, FrameDecoder, MAX_CONTEXT};
 use husec_core::proto::control::ControlMessage;
+use husec_core::proto::frame::{Frame, FrameDecoder, MAX_CONTEXT};
 use husec_core::proto::{SeqRecv, SeqSend};
 
 #[test]
@@ -82,7 +82,7 @@ fn control_messages_roundtrip() {
         ver: 1,
         a_nonce: [9u8; 32],
         caps: 0x7f,
-        peer_id: Some("device-b".into()),
+        peer_id: Some("remote".into()),
     };
     let enc = msg.encode();
     assert_eq!(ControlMessage::decode(&enc).unwrap(), msg);
@@ -168,8 +168,10 @@ fn policy_blocks_remote_credential_creation_by_default() {
     };
     assert!(engine.select(&meta).is_err(), "默认必须禁止远程创建凭据");
 
-    let mut cfg = PolicyConfig::default();
-    cfg.allow_remote_create = true;
+    let cfg = PolicyConfig {
+        allow_remote_create: true,
+        ..Default::default()
+    };
     let engine = PolicyEngine::new(cfg, BackendKind::Remote);
     let sel = engine.select(&meta).unwrap();
     assert_eq!(sel.backend, BackendKind::Remote);
@@ -181,8 +183,10 @@ fn policy_honours_rp_remote_ban() {
     use husec_core::policy::{BackendKind, PolicyConfig, PolicyEngine, RpRule};
     use std::collections::HashMap;
 
-    let mut cfg = PolicyConfig::default();
-    cfg.fallback_order = vec![BackendKind::Software, BackendKind::Remote];
+    let mut cfg = PolicyConfig {
+        fallback_order: vec![BackendKind::Software, BackendKind::Remote],
+        ..Default::default()
+    };
     let mut rules = HashMap::new();
     rules.insert(
         "bank.example".to_string(),

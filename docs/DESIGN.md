@@ -269,7 +269,7 @@ SR-003 设备 B MUST NOT 仅凭设备 A 的“UV 已完成”消息执行签名�
 SR-004 设备 B SHOULD 显示 RP ID 与请求来源，并要求本地确认。
 SR-005 系统 MUST 防重放：序号单调、nonce 唯一、会话短期有效。
 SR-006 私钥、PIN、生物模板 MUST NOT 写入日志、崩溃转储或遥测。
-SR-007 软件密钥私钥 MUST 由 OS 密钥库/TPM/安全飞地保护；若使用文件封装，MUST 使用平台绑定密钥加密。
+SR-007 软件密钥私钥 MUST 由 OS 密钥库/TPM/安全飞地保护；文件后端为受支持的生产选项，MUST 使用平台绑定密钥加密，并在 TPM 不可用时默认回退且要求用户确认。
 SR-008 配对信息 MUST 支持撤销；撤销后旧会话 MUST 失效。
 SR-009 系统 SHOULD 提供远程访问审计日志：时间、A 标识、B 标识、RP ID、操作、结果，不含签名原文。
 SR-010 mDNS 发现结果 MUST 经握手认证后才可信任。
@@ -297,40 +297,51 @@ BACKEND_UNAVAILABLE 本地/远程后端不可用 返回 CTAP 错误
 示例配置：
 
 ```yaml
-device_a:
-  virtual_authenticator:
-    enabled: true
-    transports: ["internal", "usb", "hybrid"]
-  policy:
-    default_backend: "remote_preferred"
-    fallback_order: ["remote", "local_software", "local_hardware"]
-    rp_rules:
-      "example.com":
-        allow_remote: true
-        require_uv: true
-  discovery:
-    mdns_enabled: true
-    service_type: "_remotefido._tcp.local"
-  manual_peers:
-    - id: "device-b-study"
-      endpoint: "wss://192.168.1.20:8443/remotefido"
-      pinned_public_key: "base64..."
+# 本地守护进程
+version: 1
+virtual_authenticator:
+  enabled: true
+  transports: ["internal", "usb", "hybrid"]
+active_backend: "remote"
+policy:
+  default_backend: "remote"
+  fallback_order: ["remote", "software", "hardware"]
+  allow_remote_create: false
+  rp_rules:
+    "example.com":
+      allow_remote: true
+      require_uv: true
+discovery:
+  mdns_enabled: true
+  service_type: "_remotefido._tcp.local"
+manual_peers:
+  - id: "remote-study"
+    endpoint: "quic://192.168.1.20:8443"
+    pinned_spki_sha256: "base64..."
+software:
+  key_store: "file"
+storage:
+  state_dir: "/var/lib/husec"
+  audit_dir: "/var/log/husec"
+```
 
-device_b:
-  tunnel_server:
-    listen: "0.0.0.0:8443"
-    tls:
-      cert: "/etc/remotefido/cert.pem"
-      key: "/etc/remotefido/key.pem"
-  approval:
-    mode: "per_request"   # per_request | per_session | remember
-    show_rp_id: true
-  backends:
-    hardware:
-      enabled: true
-    software:
-      enabled: true
-      key_store: "os_keychain"
+```yaml
+# 远程认证端
+version: 1
+listen: "0.0.0.0:8443"
+identity: "/var/lib/husec-remote/identity.pem"
+approval:
+  mode: "per_request"   # per_request | per_session | remember
+  show_rp_id: true
+backends:
+  hardware:
+    enabled: true
+  software:
+    enabled: true
+    key_store: "os_keychain"
+storage:
+  state_dir: "/var/lib/husec-remote"
+  audit_dir: "/var/log/husec-remote"
 ```
 
 ---

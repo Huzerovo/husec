@@ -9,15 +9,9 @@ use crate::policy::{BackendKind, PolicyConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AConfig {
+pub struct Config {
     #[serde(default = "one")]
     pub version: u32,
-    pub device_a: DeviceA,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeviceA {
     #[serde(default)]
     pub virtual_authenticator: VaConfig,
     #[serde(default = "default_active")]
@@ -41,23 +35,28 @@ pub struct DeviceA {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SoftwareConfig {
-    /// `tpm`（默认）或 `file`（平台绑定封装文件，仅供无 TPM 环境）。
+    /// `file`（默认）或 `tpm`（TPM2）。
+    ///
+    /// `file` 是默认的生产选项，用于没有 TPM/物理密钥的设备；
+    /// 其私钥以机器绑定密钥封装，复制到其他机器后无法解密。
     #[serde(default = "default_backend_key_store")]
     pub key_store: String,
-    /// 无 TPM 时是否允许回退到封装文件；默认禁止（SR-007）。
-    #[serde(default)]
+    /// TPM 初始化失败时是否自动回退到封装文件。默认启用。
+    ///
+    /// 回退后守护进程会记录高风险告警并要求用户确认（`husecctl confirm-backend`）。
+    #[serde(default = "yes")]
     pub allow_insecure_fallback: bool,
 }
 
 fn default_backend_key_store() -> String {
-    "tpm".into()
+    "file".into()
 }
 
 impl Default for SoftwareConfig {
     fn default() -> Self {
         Self {
             key_store: default_backend_key_store(),
-            allow_insecure_fallback: false,
+            allow_insecure_fallback: true,
         }
     }
 }
@@ -184,6 +183,13 @@ pub struct TunnelConfig {
     pub approval_timeout_s: u64,
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_s: u64,
+    /// 用户级 `husec-web-bridge` 的本地 socket（守护进程监听）。
+    #[serde(default = "default_bridge_socket")]
+    pub bridge_socket: String,
+}
+
+fn default_bridge_socket() -> String {
+    "/run/husec/web-bridge.sock".into()
 }
 
 fn default_max_frame() -> usize {
@@ -210,6 +216,7 @@ impl Default for TunnelConfig {
             session_max_s: default_session_max(),
             approval_timeout_s: default_approval_timeout(),
             connect_timeout_s: default_connect_timeout(),
+            bridge_socket: default_bridge_socket(),
         }
     }
 }
@@ -252,22 +259,22 @@ impl Default for StorageConfig {
 }
 
 // ---------------------------------------------------------------------------
-// 设备 B
+// 远程认证端（网络侧）
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BConfig {
+pub struct RemoteConfig {
     #[serde(default = "one")]
     pub version: u32,
-    pub device_b: DeviceB,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeviceB {
-    #[serde(default)]
-    pub tunnel_server: TunnelServerConfig,
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    #[serde(default = "default_identity")]
+    pub identity: String,
+    #[serde(default = "default_max_frame")]
+    pub max_frame_payload: usize,
+    #[serde(default = "default_idle")]
+    pub idle_timeout_s: u64,
     #[serde(default)]
     pub approval: ApprovalConfig,
     #[serde(default)]
@@ -278,33 +285,30 @@ pub struct DeviceB {
     pub discovery: DiscoveryConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TunnelServerConfig {
-    #[serde(default = "default_listen")]
-    pub listen: String,
-    #[serde(default = "default_identity")]
-    pub identity: String,
-    #[serde(default = "default_max_frame")]
-    pub max_frame_payload: usize,
-    #[serde(default = "default_idle")]
-    pub idle_timeout_s: u64,
-}
-
 fn default_listen() -> String {
     "0.0.0.0:8443".into()
 }
 fn default_identity() -> String {
-    "/var/lib/husec-b/identity.pem".into()
+    "/var/lib/husec-remote/identity.pem".into()
 }
 
-impl Default for TunnelServerConfig {
+impl Default for RemoteConfig {
     fn default() -> Self {
+        let storage = StorageConfig {
+            state_dir: "/var/lib/husec-remote".into(),
+            audit_dir: "/var/log/husec-remote".into(),
+            ..Default::default()
+        };
         Self {
+            version: 1,
             listen: default_listen(),
             identity: default_identity(),
             max_frame_payload: default_max_frame(),
             idle_timeout_s: default_idle(),
+            approval: ApprovalConfig::default(),
+            backends: BackendsConfig::default(),
+            storage,
+            discovery: DiscoveryConfig::default(),
         }
     }
 }
@@ -351,15 +355,10 @@ pub struct BackendsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Default)]
 pub struct BackendToggle {
     #[serde(default)]
     pub enabled: bool,
-}
-
-impl Default for BackendToggle {
-    fn default() -> Self {
-        Self { enabled: false }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,35 +387,33 @@ impl Default for SoftwareBackendConfig {
 // 加载
 // ---------------------------------------------------------------------------
 
-pub fn load_a(path: &Path) -> Result<AConfig, String> {
+pub fn load(path: &Path) -> Result<Config, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("读取配置失败: {e}"))?;
-    let cfg: AConfig = serde_yaml::from_str(&raw).map_err(|e| format!("配置解析失败: {e}"))?;
+    let cfg: Config = serde_yaml::from_str(&raw).map_err(|e| format!("配置解析失败: {e}"))?;
     if cfg.version != 1 {
         return Err(format!("不支持的配置版本: {}", cfg.version));
     }
-    validate_a(&cfg)?;
+    validate(&cfg)?;
     Ok(cfg)
 }
 
-pub fn load_b(path: &Path) -> Result<BConfig, String> {
+pub fn load_remote(path: &Path) -> Result<RemoteConfig, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("读取配置失败: {e}"))?;
-    let cfg: BConfig = serde_yaml::from_str(&raw).map_err(|e| format!("配置解析失败: {e}"))?;
+    let cfg: RemoteConfig = serde_yaml::from_str(&raw).map_err(|e| format!("配置解析失败: {e}"))?;
     if cfg.version != 1 {
         return Err(format!("不支持的配置版本: {}", cfg.version));
     }
     Ok(cfg)
 }
 
-fn validate_a(cfg: &AConfig) -> Result<(), String> {
-    if cfg.device_a.virtual_authenticator.max_ctaphid_message > 7609 {
+fn validate(cfg: &Config) -> Result<(), String> {
+    if cfg.virtual_authenticator.max_ctaphid_message > 7609 {
         return Err("virtual_authenticator.max_ctaphid_message 不得超过 7609".into());
     }
-    if cfg.device_a.tunnel.max_frame_payload < 1024
-        || cfg.device_a.tunnel.max_frame_payload > 262_144
-    {
+    if cfg.tunnel.max_frame_payload < 1024 || cfg.tunnel.max_frame_payload > 262_144 {
         return Err("tunnel.max_frame_payload 必须在 1024..262144".into());
     }
-    for peer in &cfg.device_a.manual_peers {
+    for peer in &cfg.manual_peers {
         if !peer.endpoint.starts_with("quic://") {
             return Err(format!(
                 "手动对端 {} 的 endpoint 必须使用 quic:// 方案（PROTOCOL.md §2）",

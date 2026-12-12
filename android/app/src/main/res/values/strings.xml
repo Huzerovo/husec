@@ -3,5 +3,5 @@
     <string name="app_name">远程认证器</string>
     <string name="channel_name">远程认证器服务</string>
     <string name="channel_desc">远程 FIDO 认证器运行状态</string>
-    <string name="notification_title">RemoteFIDO 设备 B</string>
+    <string name="notification_title">RemoteFIDO 远程认证端</string>
 </resources>

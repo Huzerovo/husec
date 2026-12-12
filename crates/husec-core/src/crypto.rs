@@ -26,11 +26,6 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
-fn hkdf512(ikm: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), &'static str> {
-    let hk = Hkdf::<Sha512>::new(Some(salt), ikm);
-    hk.expand(info, out).map_err(|_| "HKDF-SHA512 派生长度非法")
-}
-
 fn hkdf256(ikm: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), &'static str> {
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
     hk.expand(info, out).map_err(|_| "HKDF-SHA256 派生长度非法")
@@ -88,13 +83,7 @@ pub fn pairing_proof(
 /// CTAP2 pinUvAuthProtocol 2 的 HMAC 密钥派生。
 pub fn pin_hmac_key(shared_secret: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    hkdf256(
-        shared_secret,
-        &[0u8; 32],
-        b"CTAP2 HMAC key",
-        &mut out,
-    )
-    .expect("长度合法");
+    hkdf256(shared_secret, &[0u8; 32], b"CTAP2 HMAC key", &mut out).expect("长度合法");
     out
 }
 
@@ -145,15 +134,15 @@ pub fn pin_auth_for(proto: u8, shared_secret: &[u8], msg: &[u8]) -> Vec<u8> {
 
 /// 从 X.509 证书计算 SPKI SHA-256 指纹。
 pub fn spki_sha256(cert_der: &[u8]) -> Result<[u8; 32], String> {
-    let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
-        .map_err(|e| format!("证书解析失败: {e}"))?;
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(cert_der).map_err(|e| format!("证书解析失败: {e}"))?;
     Ok(sha256(cert.tbs_certificate.subject_pki.raw))
 }
 
 /// 校验证书有效期（允许 ±300s 时钟偏差）。
 pub fn cert_validity_ok(cert_der: &[u8]) -> Result<(), String> {
-    let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
-        .map_err(|e| format!("证书解析失败: {e}"))?;
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(cert_der).map_err(|e| format!("证书解析失败: {e}"))?;
     let now = crate::util::now_unix() as i64;
     let skew = 300i64;
     let not_before = cert.validity().not_before.timestamp();

@@ -192,7 +192,10 @@ impl ControlMessage {
                 ("b_nonce", Value::Bytes(b_nonce.to_vec())),
                 ("session_id", Value::Bytes(session_id.to_vec())),
                 ("caps", Value::Integer((*caps as i64).into())),
-                ("approval_mode", Value::Integer((*approval_mode as i64).into())),
+                (
+                    "approval_mode",
+                    Value::Integer((*approval_mode as i64).into()),
+                ),
             ],
             SessionOpen {
                 session_id,
@@ -241,7 +244,10 @@ impl ControlMessage {
                 ("granularity", Value::Integer((*granularity as i64).into())),
                 ("expires_at", Value::Integer((*expires_at).into())),
             ],
-            ApprovalResult { result, granularity } => vec![
+            ApprovalResult {
+                result,
+                granularity,
+            } => vec![
                 ("result", Value::Integer((*result as i64).into())),
                 ("granularity", Value::Integer((*granularity as i64).into())),
             ],
@@ -341,7 +347,9 @@ impl ControlMessage {
                 note: get_text(&v, "note").map(|s| s.to_string()),
             },
             "APPROVAL_REQUEST" => ApprovalRequest {
-                rp_id: get_text(&v, "rp_id").ok_or(TunnelError::FrameInvalid)?.to_string(),
+                rp_id: get_text(&v, "rp_id")
+                    .ok_or(TunnelError::FrameInvalid)?
+                    .to_string(),
                 op: get_u8(&v, "op")?,
                 granularity: get_u8(&v, "granularity")?,
                 expires_at: get_u64(&v, "expires_at")?,

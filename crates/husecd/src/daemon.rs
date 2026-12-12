@@ -2,11 +2,12 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use husec_core::audit::{AuditEvent, AuditLog};
-use husec_core::config::AConfig;
+use husec_core::config::Config;
 use husec_core::policy::{BackendKind, PolicyConfig};
 use husec_core::store::{AppStore, Pairing};
 use husec_core::transport::Identity;
@@ -15,11 +16,12 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::backends::remote::RemoteBackend;
+use crate::bridge::BridgeServer;
 use crate::discovery::Discovery;
 use crate::va::{ApprovalHub, VirtualAuthenticator};
 
 pub struct Daemon {
-    pub cfg: AConfig,
+    pub cfg: Config,
     pub config_path: PathBuf,
     pub identity: Arc<Identity>,
     pub va: Arc<VirtualAuthenticator>,
@@ -30,8 +32,16 @@ pub struct Daemon {
     pub discovery: Arc<Discovery>,
     pub input_tx: mpsc::UnboundedSender<Vec<[u8; 64]>>,
     pub remote: Option<Arc<RemoteBackend>>,
+    /// 用户级 `husec-web-bridge` 的本地 socket 服务。
+    pub bridge: Arc<BridgeServer>,
     pub started: Instant,
     pub uhid_ready: bool,
+    /// 实际生效的软件密钥库：`tpm` 或 `file`。
+    pub software_key_store: String,
+    /// 是否发生了 TPM→文件后端自动回退。
+    pub file_backend_fallback: bool,
+    /// 回退是否已被用户确认。
+    pub file_backend_confirmed: AtomicBool,
 }
 
 pub type PolicyEngineRef = husec_core::policy::PolicyEngine;
@@ -45,8 +55,8 @@ impl Daemon {
             "uptime_s": self.started.elapsed().as_secs(),
             "active_backend": self.policy.active().name(),
             "uhid_ready": self.uhid_ready,
-            "virtual_authenticator": self.cfg.device_a.virtual_authenticator.enabled,
-            "peer_id": self.cfg.device_a.manual_peers.first().map(|p| p.id.clone()),
+            "virtual_authenticator": self.cfg.virtual_authenticator.enabled,
+            "peer_id": self.cfg.manual_peers.first().map(|p| p.id.clone()),
             "pairings": pairings,
             "pending_approvals": self.hub.pending(),
             "remote_session": self.remote.is_some(),
@@ -55,7 +65,33 @@ impl Daemon {
                 "fallback_order": self.policy.config().fallback_order.iter().map(|b| b.name()).collect::<Vec<_>>(),
             },
             "identity_fp": hex::encode(self.identity.fingerprint().unwrap_or([0u8; 32])),
+            "uv_mode": if self.software_key_store == "file" { "approval" } else { "pin" },
+            "web_bridge_connected": self.bridge.connected_now(),
+            "web_bridge_socket": self.bridge.path().display().to_string(),
+            "software_key_store": self.software_key_store,
+            "file_backend_fallback": self.file_backend_fallback,
+            "file_backend_confirmed": self.file_backend_confirmed.load(Ordering::SeqCst),
+            "file_backend_needs_confirmation": self.file_backend_fallback
+                && !self.file_backend_confirmed.load(Ordering::SeqCst),
         })
+    }
+
+    /// 确认接受 TPM→文件后端降级（仅影响告警，不改变当前运行中的密钥库）。
+    pub fn confirm_backend(&self) -> Value {
+        if !self.file_backend_fallback {
+            return json!({"ok": true, "note": "当前未使用文件后端回退，无需确认"});
+        }
+        match self.store.set_setting("file_backend_confirmed", "1") {
+            Ok(()) => {
+                self.file_backend_confirmed.store(true, Ordering::SeqCst);
+                self.audit.write(
+                    &AuditEvent::new("local", "file_backend_confirm", "ok")
+                        .approval(&self.software_key_store),
+                );
+                json!({"ok": true, "software_key_store": self.software_key_store})
+            }
+            Err(e) => json!({"ok": false, "error": e}),
+        }
     }
 
     pub fn backends(&self) -> Value {
@@ -80,9 +116,8 @@ impl Daemon {
         };
         match self.policy.switch_active(kind) {
             Ok(()) => {
-                self.audit.write(
-                    &AuditEvent::new("local", "backend_switch", "ok").approval(kind.name()),
-                );
+                self.audit
+                    .write(&AuditEvent::new("local", "backend_switch", "ok").approval(kind.name()));
                 if let Some(remote) = &self.remote {
                     let rt = tokio::runtime::Handle::current();
                     let remote = remote.clone();
@@ -165,34 +200,52 @@ impl Daemon {
         }
     }
 
-    /// A 侧配对：使用 B 屏幕上的 6 位码。
-    pub async fn pair(
-        &self,
-        endpoint: &str,
-        code: &str,
-        peer_id: &str,
-        label: &str,
-    ) -> Value {
-        let (host, addr) = match husec_core::transport::parse_endpoint(endpoint) {
-            Ok(v) => v,
-            Err(e) => return json!({"ok": false, "error": e}),
-        };
-        let _ = host;
-        match husec_core::tunnel::pair(
-            &self.identity,
-            addr,
-            code,
-            peer_id,
-            label,
-            std::time::Duration::from_secs(120),
-        )
-        .await
+    /// A 侧配对：使用 B 屏幕上的 6 位码。网络与握手由用户级 web-bridge 执行。
+    pub async fn pair(&self, endpoint: &str, code: &str, peer_id: &str, label: &str) -> Value {
+        // 提前校验地址，给出明确错误。
+        if let Err(e) = husec_core::transport::parse_endpoint(endpoint) {
+            return json!({"ok": false, "error": e});
+        }
+        let req = json!({
+            "cmd": "pair",
+            "endpoint": endpoint,
+            "code": code,
+            "peer_id": peer_id,
+            "label": label,
+            "timeout_s": 120,
+        });
+        match self
+            .bridge
+            .request(
+                &req,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(125),
+            )
+            .await
         {
-            Ok(outcome) => {
+            Ok(v) => {
+                let got_peer = v
+                    .get("peer_id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(peer_id)
+                    .to_string();
+                let got_label = v
+                    .get("label")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(label)
+                    .to_string();
+                let fp_hex = v.get("peer_fp").and_then(|x| x.as_str()).unwrap_or("");
+                let Some(peer_fp) = hex::decode(fp_hex)
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                else {
+                    return json!({"ok": false, "error": "web-bridge 返回的指纹非法"});
+                };
+
                 let pairing = Pairing {
-                    peer_id: outcome.peer_id.clone(),
-                    spki_sha256: hex::encode(outcome.peer_fp),
-                    label: outcome.label.clone(),
+                    peer_id: got_peer.clone(),
+                    spki_sha256: hex::encode(peer_fp),
+                    label: got_label,
                     created_at: now_unix(),
                     last_seen: now_unix(),
                     approval_default: "per_request".into(),
@@ -201,23 +254,23 @@ impl Daemon {
                     return json!({"ok": false, "error": e});
                 }
                 if let Some(remote) = &self.remote {
-                    remote.update_peer(addr, outcome.peer_fp).await;
+                    remote.update_peer(endpoint.to_string(), peer_fp).await;
                 }
                 self.audit
-                    .write(&AuditEvent::new("local", "pairing", "success").peer(&outcome.peer_id));
+                    .write(&AuditEvent::new("local", "pairing", "success").peer(&got_peer));
                 json!({
                     "ok": true,
-                    "peer_id": outcome.peer_id,
-                    "fp": hex::encode(outcome.peer_fp),
-                    "short_fp": husec_core::pairing::short_fingerprint(&outcome.peer_fp),
+                    "peer_id": got_peer,
+                    "fp": hex::encode(peer_fp),
+                    "short_fp": husec_core::pairing::short_fingerprint(&peer_fp),
                 })
             }
             Err(e) => {
                 self.audit.write(
                     &AuditEvent::new("local", "pairing", "failed")
-                        .err(e.code()),
+                        .err(husec_core::error::TunnelError::PairingFailed.code()),
                 );
-                json!({"ok": false, "error": format!("{e}（{}）", e.name())})
+                json!({"ok": false, "error": e.message()})
             }
         }
     }
@@ -227,16 +280,50 @@ impl Daemon {
     }
 
     pub fn approve(&self, id: u64, allow: bool, pin: Option<String>) -> Value {
+        let Some(pending) = self.hub.find(id) else {
+            return json!({
+                "ok": false,
+                "error": "未找到该待审批请求（可能已超时、已被处理，或被新的请求替换）",
+            });
+        };
+
+        if allow && pending.uv_required && self.software_key_store != "file" {
+            let Some(ref pin_value) = pin else {
+                return json!({
+                    "ok": false,
+                    "error": format!(
+                        "ID={id} 需要 UV（用户验证），不能直接允许。\n                         请使用：husecctl approve allow {id} --pin <软件PIN>\n                         若尚未设置 PIN，请先在浏览器中设置 PIN，或运行：fido2-token -S <hidraw设备>"
+                    ),
+                });
+            };
+            if !self.va.verify_local_uv(pin_value) {
+                return json!({
+                    "ok": false,
+                    "error": "软件 PIN 错误或尚未设置；该请求仍在等待审批",
+                });
+            }
+        }
+
         let ok = match pin {
             Some(p) => self.hub.resolve_with_pin(id, allow, Some(p)),
             None => self.hub.resolve(id, allow),
         };
         if ok {
-            self.audit.write(
-                &AuditEvent::new("local", "approval", if allow { "allowed" } else { "denied" }),
-            );
+            self.audit.write(&AuditEvent::new(
+                "local",
+                "approval",
+                if allow { "allowed" } else { "denied" },
+            ));
+            json!({
+                "ok": true,
+                "id": id,
+                "operation": pending.operation,
+                "rp_id": pending.rp_id,
+                "uv_required": pending.uv_required,
+            })
+        } else {
+            json!({"ok": false, "error": "审批请求在提交前已失效，请重试"})
         }
-        json!({"ok": ok, "error": if ok { None } else { Some("未找到待审批请求") }})
     }
 
     pub async fn selftest(&self) -> Value {
@@ -277,7 +364,7 @@ impl Daemon {
     }
 
     pub fn audit_tail(&self, n: usize) -> Value {
-        let dir = &self.cfg.device_a.storage.audit_dir;
+        let dir = &self.cfg.storage.audit_dir;
         let Ok(entries) = std::fs::read_dir(dir) else {
             return json!({"ok": true, "lines": Vec::<String>::new()});
         };
@@ -312,18 +399,13 @@ impl Daemon {
 
     pub fn endpoint_of(&self, peer_id: &str) -> Option<(String, SocketAddr)> {
         self.cfg
-            .device_a
             .manual_peers
             .iter()
             .find(|p| p.id == peer_id)
-            .and_then(|p| {
-                husec_core::transport::parse_endpoint(&p.endpoint)
-                    .ok()
-                    .map(|(h, a)| (h, a))
-            })
+            .and_then(|p| husec_core::transport::parse_endpoint(&p.endpoint).ok())
     }
 
     pub fn add_manual_peer(&mut self, peer: husec_core::config::ManualPeer) {
-        self.cfg.device_a.manual_peers.push(peer);
+        self.cfg.manual_peers.push(peer);
     }
 }

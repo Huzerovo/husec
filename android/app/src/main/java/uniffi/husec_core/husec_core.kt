@@ -1927,10 +1927,10 @@ sealed class HusecException: kotlin.Exception() {
     
     class Message(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : HusecException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
 
@@ -1961,7 +1961,7 @@ public object FfiConverterTypeHusecError : FfiConverterRustBuffer<HusecException
             is HusecException.Message -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
         }
     }
@@ -1970,7 +1970,7 @@ public object FfiConverterTypeHusecError : FfiConverterRustBuffer<HusecException
         when(value) {
             is HusecException.Message -> {
                 buf.putInt(1)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

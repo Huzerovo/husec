@@ -15,11 +15,8 @@ pub async fn serve(path: PathBuf, daemon: Arc<Daemon>) -> std::io::Result<()> {
     }
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660));
-    }
+    // root 运行时把控制面 socket 交给 input 组，普通用户可直接使用 husecctl。
+    crate::bridge::set_socket_permissions(&path);
     tracing::info!(socket = %path.display(), "控制面已就绪");
     loop {
         match listener.accept().await {
@@ -84,17 +81,24 @@ async fn dispatch(daemon: &Arc<Daemon>, req: Value) -> Value {
             let peer_id = req
                 .get("peer_id")
                 .and_then(|v| v.as_str())
-                .unwrap_or("device-b");
-            let label = req.get("label").and_then(|v| v.as_str()).unwrap_or("设备 B");
+                .unwrap_or("remote");
+            let label = req
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("远程认证器");
             daemon.pair(endpoint, code, peer_id, label).await
         }
         "approve_list" => daemon.approve_list(),
         "approve" => {
             let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
             let allow = req.get("allow").and_then(|v| v.as_bool()).unwrap_or(false);
-            let pin = req.get("pin").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let pin = req
+                .get("pin")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             daemon.approve(id, allow, pin)
         }
+        "confirm_backend" => daemon.confirm_backend(),
         "discovery" => daemon.discovery(),
         "devices" => daemon.devices(),
         "selftest" => daemon.selftest().await,

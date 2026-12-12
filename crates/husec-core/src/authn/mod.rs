@@ -1,6 +1,6 @@
 //! 软件认证器引擎：实现 CTAP2 最小命令集。
 //!
-//! 该引擎被设备 B（Android / Linux）使用，也被设备 A 的 `software` 与 `mock` 后端复用。
+//! 该引擎被远程认证端（Android / Linux）使用，也被本地 `software` 与 `mock` 后端复用。
 //! 私钥操作全部委托给 [`CredentialKeyStore`]，引擎本身不接触私钥。
 //!
 //! 注意：引擎是**同步**的。平台 UV（生物识别/TPM PIN）由调用方在调用前完成，
@@ -116,7 +116,11 @@ impl SoftwareAuthenticator {
     pub fn handle(&self, request: &[u8], ctx: &OpContext) -> Vec<u8> {
         let resp = self.handle_inner(request, ctx);
         if resp.len() == 1 && resp[0] != CTAP1_ERR_SUCCESS {
-            tracing::debug!(cmd = cmd::name(request.first().copied().unwrap_or(0)), code = resp[0], "CTAP 命令返回错误");
+            tracing::debug!(
+                cmd = cmd::name(request.first().copied().unwrap_or(0)),
+                code = resp[0],
+                "CTAP 命令返回错误"
+            );
         }
         resp
     }
@@ -266,10 +270,7 @@ impl SoftwareAuthenticator {
             }
         }
 
-        let pin_granted = match self.check_pin_auth(&v, client_data_hash) {
-            Ok(g) => g,
-            Err(code) => return Err(code),
-        };
+        let pin_granted = self.check_pin_auth(&v, client_data_hash)?;
         let uv = ctx.uv_granted || pin_granted;
         if want_uv && !uv {
             return Err(if self.pin_set() {
@@ -366,10 +367,7 @@ impl SoftwareAuthenticator {
             return Err(CTAP2_ERR_INVALID_OPTION);
         }
 
-        let pin_granted = match self.check_pin_auth(&v, client_data_hash) {
-            Ok(g) => g,
-            Err(code) => return Err(code),
-        };
+        let pin_granted = self.check_pin_auth(&v, client_data_hash)?;
         let uv = ctx.uv_granted || pin_granted;
         if want_uv && !uv {
             return Err(if self.pin_set() {
@@ -418,7 +416,10 @@ impl SoftwareAuthenticator {
 
         let mut signed = auth_data.clone();
         signed.extend_from_slice(client_data_hash);
-        let signature = match self.keys.sign(&cred.cred_id, &signed, want_uv && !pin_granted) {
+        let signature = match self
+            .keys
+            .sign(&cred.cred_id, &signed, want_uv && !pin_granted)
+        {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(error = %e, "签名失败");

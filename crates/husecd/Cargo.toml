@@ -26,6 +26,7 @@ mdns-sd.workspace = true
 tss-esapi = { version = "7", optional = true }
 sha2 = "0.10"
 p256 = { version = "0.13", features = ["ecdsa"] }
+uhid-virt = "0.0.8"
 
 [features]
 default = ["tpm"]

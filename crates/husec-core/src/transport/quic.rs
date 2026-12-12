@@ -23,9 +23,8 @@ pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 fn transport_config(idle: Duration) -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.max_idle_timeout(Some(
-        idle.try_into().unwrap_or(quinn::IdleTimeout::from(
-            quinn::VarInt::from_u32(30_000),
-        )),
+        idle.try_into()
+            .unwrap_or(quinn::IdleTimeout::from(quinn::VarInt::from_u32(30_000))),
     ));
     tc.keep_alive_interval(Some(Duration::from_secs(10)));
     // 关闭 0-RTT（PROTOCOL.md §2.1）
@@ -33,7 +32,10 @@ fn transport_config(idle: Duration) -> Arc<quinn::TransportConfig> {
     Arc::new(tc)
 }
 
-pub fn client_endpoint(identity: &Identity, idle: Duration) -> Result<quinn::Endpoint, TunnelError> {
+pub fn client_endpoint(
+    identity: &Identity,
+    idle: Duration,
+) -> Result<quinn::Endpoint, TunnelError> {
     let provider = crypto_provider();
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -46,8 +48,7 @@ pub fn client_endpoint(identity: &Identity, idle: Duration) -> Result<quinn::End
     cfg.enable_early_data = false;
     cfg.resumption = rustls::client::Resumption::disabled();
 
-    let quic_cfg =
-        QuicClientConfig::try_from(cfg).map_err(|_| TunnelError::HandshakeFailed)?;
+    let quic_cfg = QuicClientConfig::try_from(cfg).map_err(|_| TunnelError::HandshakeFailed)?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
     client_cfg.transport_config(transport_config(idle));
 
@@ -149,13 +150,25 @@ pub fn parse_endpoint(spec: &str) -> Result<(String, SocketAddr), String> {
         .ok_or_else(|| format!("endpoint 必须以 quic:// 开头: {spec}"))?;
     let (host, port) = if let Some(stripped) = rest.strip_prefix('[') {
         // IPv6 字面量
-        let end = stripped.find(']').ok_or_else(|| format!("非法 IPv6 地址: {spec}"))?;
+        let end = stripped
+            .find(']')
+            .ok_or_else(|| format!("非法 IPv6 地址: {spec}"))?;
         let host = &stripped[..end];
         let port_part = stripped[end + 1..].trim_start_matches(':');
-        (host.to_string(), if port_part.is_empty() { crate::DEFAULT_PORT } else { port_part.parse().map_err(|_| format!("非法端口: {spec}"))? })
+        (
+            host.to_string(),
+            if port_part.is_empty() {
+                crate::DEFAULT_PORT
+            } else {
+                port_part.parse().map_err(|_| format!("非法端口: {spec}"))?
+            },
+        )
     } else {
         match rest.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.parse().map_err(|_| format!("非法端口: {spec}"))?),
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse().map_err(|_| format!("非法端口: {spec}"))?,
+            ),
             None => (rest.to_string(), crate::DEFAULT_PORT),
         }
     };

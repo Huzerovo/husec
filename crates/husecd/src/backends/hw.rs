@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use husec_core::backend::AuthenticatorBackend;
 use husec_core::backend::{BackendCaps, BoxFuture};
 use husec_core::ctaphid::{self, cmd, Assembler, Push, BROADCAST_CID};
 use husec_core::error::BackendError;
 use husec_core::policy::BackendKind;
-use husec_core::backend::AuthenticatorBackend;
 
 const OUR_NAME: &str = super::super::uhid::DEVICE_NAME;
 
@@ -111,8 +111,7 @@ impl HidDevice {
         let mut nonce = [0u8; 8];
         use rand::RngCore;
         rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let packets =
-            ctaphid::encode(BROADCAST_CID, cmd::INIT, &nonce).ok()?;
+        let packets = ctaphid::encode(BROADCAST_CID, cmd::INIT, &nonce).ok()?;
         for p in packets {
             self.write_packet(&p).ok()?;
         }
@@ -254,7 +253,9 @@ impl HardwareBackend {
     fn transact(&self, payload: &[u8]) -> Result<Vec<u8>, BackendError> {
         self.ensure_device()?;
         let mut guard = self.device.lock().unwrap_or_else(|e| e.into_inner());
-        let dev = guard.as_mut().ok_or(BackendError::Unavailable("设备未就绪".into()))?;
+        let dev = guard
+            .as_mut()
+            .ok_or(BackendError::Unavailable("设备未就绪".into()))?;
         match dev.transaction(payload, self.timeout) {
             Ok(v) => Ok(v),
             Err(e) => {

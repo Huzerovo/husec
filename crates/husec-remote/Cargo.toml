@@ -1,11 +1,11 @@
 [package]
-name = "husec-b"
+name = "husec-remote"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "husec-b"
+name = "husec-remote"
 path = "src/main.rs"
 
 [dependencies]

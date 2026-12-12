@@ -16,13 +16,16 @@ if getent group tss >/dev/null 2>&1; then
     adduser husec tss 2>/dev/null || true
 fi
 
-mkdir -p /var/lib/husec /var/log/husec /run/husec
-chown husec:husec /var/lib/husec /var/log/husec /run/husec
-chmod 0700 /var/lib/husec
-chmod 0750 /var/log/husec /run/husec
+mkdir -p /var/lib/husec /var/log/husec /run/husec /var/lib/husec-remote /var/log/husec-remote
+chown husec:husec /var/lib/husec /var/log/husec /run/husec /var/lib/husec-remote /var/log/husec-remote
+chmod 0700 /var/lib/husec /var/lib/husec-remote
+chmod 0750 /var/log/husec /var/log/husec-remote /run/husec
 
 if [ ! -f /etc/husec/config.yaml ]; then
     install -m0640 -o root -g husec /usr/share/husec/config.yaml.example /etc/husec/config.yaml || true
+fi
+if [ ! -f /etc/husec/remote.yaml ]; then
+    install -m0640 -o root -g husec /usr/share/husec/remote.yaml.example /etc/husec/remote.yaml || true
 fi
 
 systemctl daemon-reload >/dev/null 2>&1 || true
@@ -33,7 +36,8 @@ echo "husec 已安装。"
 echo "  1) 编辑 /etc/husec/config.yaml"
 echo "  2) systemctl enable --now husecd"
 echo "  3) husecctl status"
+echo "  远程认证端（可选）：systemctl enable --now husec-remote"
 echo
-echo "提示：/dev/uhid 的访问权限由 udev 规则授予 husec 组；"
-echo "      外部安全密钥的 hidraw 设备同样需要加入 husec 组。"
+echo "提示：/dev/uhid 的访问权限由 udev 规则授予 input 组；"
+echo "      外部安全密钥的 hidraw 设备由 husec 组访问。"
 exit 0

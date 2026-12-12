@@ -53,8 +53,8 @@ pub fn encode_canonical(v: &Value) -> Vec<u8> {
 
 pub fn decode(bytes: &[u8]) -> Result<Value, u8> {
     let mut cur = Cursor::new(bytes);
-    let value: Value =
-        ciborium::de::from_reader(&mut cur).map_err(|_| crate::ctap::status::CTAP2_ERR_INVALID_CBOR)?;
+    let value: Value = ciborium::de::from_reader(&mut cur)
+        .map_err(|_| crate::ctap::status::CTAP2_ERR_INVALID_CBOR)?;
     if cur.position() as usize != bytes.len() {
         return Err(crate::ctap::status::CTAP2_ERR_INVALID_CBOR);
     }
@@ -91,7 +91,7 @@ pub fn canonicalize(v: Value) -> Value {
     }
 }
 
-pub fn map_get<'a>(v: &'a Value, key: i64) -> Option<&'a Value> {
+pub fn map_get(v: &Value, key: i64) -> Option<&Value> {
     if let Value::Map(entries) = v {
         let want = Integer::from(key);
         for (k, val) in entries {

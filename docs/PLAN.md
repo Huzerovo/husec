@@ -11,7 +11,7 @@
 
 | 编号 | 决策项 | 结论 |
 |---|---|---|
-| D-01 | 角色映射 | Linux = 设备 A（虚拟 CTAP2 认证器）；Android = 设备 B（远程认证器）；另提供 Linux 版 B 用于联调与自动化测试 |
+| D-01 | 角色映射 | Linux = 本地（虚拟 CTAP2 认证器）；Android = 远程认证端（远程认证器）；另提供 Linux 版 B 用于联调与自动化测试 |
 | D-02 | 交付范围 | M1–M5 全量（本地后端、隧道、安全加固、发现/配对/策略/审计、自动化验收） |
 | D-03 | 代码组织 | Rust 共享核心（`husec-core`）+ Linux 守护进程/CLI + Android Kotlin/Compose |
 | D-04 | 传输层 | QUIC（quinn + rustls），应用层做会话绑定 |
@@ -45,7 +45,7 @@ DESIGN.md 5.3 的 `TunnelFrame` 含 16 字节 `tag`。QUIC 已对整条流做 AE
 
 `aad_context` 保留为语义绑定字段：A 用 `SHA-256(rp_id)`、`SHA-256(credential_id)` 填充，B **必须重算并比对** CTAP 明文内容，不一致即 `CONTEXT_MISMATCH` 并关闭会话（SR-002、PR-F-003 的实质防护）。
 
-**残余风险（已知并接受）**：A 若完全失陷，可在自己会话内伪造上下文；这与"B 是安全边界"的设计一致——B 的交叉校验保证 A 不能把 RP-X 的帧冒充成 RP-Y，B 的本地 UV/UP 与策略仍是最终闸门（SEC-005）。
+**残余风险（已知并接受）**：A 若完全失陷，可在自己会话内伪造上下文；这与"B 是安全边界"的设计一致——B 的交叉校验保证 A 不能把 RP-X 的帧冒充成 RP-Y，远程端的本地 UV/UP 与策略仍是最终闸门（SEC-005）。
 
 ### D-3 传输从 `wss://` 改为 `quic://`
 
@@ -59,11 +59,14 @@ DESIGN.md 第 9 节示例配置使用 `wss://`。本方案为 `scheme = "quic"`�
 
 单一活动认证器语义下：`getInfo`、`makeCredential`、`reset`、`clientPIN` 只作用于**活动后端**。`getAssertion` 若携带 `allowList`，A 用凭据索引判定归属；归属不是活动后端时返回 `CTAP2_ERR_NO_CREDENTIALS` 并记审计（不静默切换，避免 AAGUID/PIN 状态错乱）。切换活动后端是显式操作（`husecctl backend switch`）。
 
-### D-6 Linux 虚拟认证器使用 `uhid` + CTAPHID
+### D-6 Linux 虚拟认证器使用 `uhid` + CTAPHID（安全封装）
 
 这是唯一不需要改造浏览器/不依赖插件、真正"对 OS 暴露标准 CTAP2"的路径。不采用 Chrome DevTools Virtual Authenticator 或浏览器扩展（均不满足 INV-1）。
 
-### D-7 Android 不承担设备 A 角色
+实现使用 `uhid-virt` 安全封装事件布局，只保留报告描述符与事件语义；权限按
+`docs/ADD_NOTE.md` 使用系统已有的 `input` 组与 udev 规则，不新增用户/组。
+
+### D-7 Android 不承担本地 角色
 
 Android 无公开 API 可对外暴露 FIDO 认证器（需 root/系统签名）。Android 端只做 B。
 
@@ -73,11 +76,25 @@ Android 无公开 API 可对外暴露 FIDO 认证器（需 root/系统签名）�
 
 ---
 
+### D-9 文件后端是受支持的生产选项
+
+`software.key_store: file` 是默认值，不再需要额外开关，用于无 TPM / 无物理密钥的设备。
+显式配置 `key_store: tpm` 时，`allow_insecure_fallback: true` 允许 TPM 不可用时自动回退，
+并要求 `husecctl confirm-backend` 确认。安全边界：机器绑定加密，不防御本机 root。
+file 后端的 UV 由本地审批完成（`uv_by_approval`），不要求用户设置或输入 client PIN；
+TPM 后端仍使用软件 PIN。
+
+### D-10 网络侧拆分为普通用户进程
+
+root 守护进程不再持有 QUIC 连接或解析网络数据；`husec-web-bridge` 以普通用户运行，
+经 `/run/husec/web-bridge.sock`（`0660 root:input`）交互。信任数据由守护进程下发，
+网络桥不落盘、不做策略决定。不新增用户/组。
+
 ## 3. 总体架构
 
 ```mermaid
 flowchart TB
-  subgraph A["设备 A：Linux"]
+  subgraph A["本地：Linux"]
     B1["浏览器 / libfido2"] -->|"/dev/hidrawN (CTAPHID)"| U["uhid 虚拟 HID"]
     U --> VA["husec-core: VirtualAuthenticator"]
     VA --> POL["PolicyEngine"]
@@ -89,9 +106,9 @@ flowchart TB
     CTL["husecctl"] <-->|"Unix socket"| BROKER["husecd broker"]
     BROKER --> POL
   end
-  RB ==>|"QUIC + TLS1.3<br/>AEAD / seq / 会话绑定"| TS["设备 B：隧道服务端"]
-  subgraph B["设备 B：Android（或 Linux 调试版）"]
-    TS --> POLB["B 侧策略 + 审批"]
+  RB ==>|"QUIC + TLS1.3<br/>AEAD / seq / 会话绑定"| TS["远程认证端：隧道服务端"]
+  subgraph B["远程认证端：Android（或 Linux 调试版）"]
+    TS --> POLB["远程端策略 + 审批"]
     POLB --> AB["软件认证器后端<br/>Keystore + 生物识别"]
     POLB --> HWB2["（P1）外接 USB 密钥"]
     POLB --> STB["Store: SQLite<br/>凭据/配对/审批/审计"]
@@ -131,7 +148,7 @@ husec/
 │   │       ├── backend/           # AuthenticatorBackend trait + 分发
 │   │       ├── store/             # SQLite schema、审计 writer
 │   │       └── ffi.rs             # UniFFI 导出（供 Android）
-│   ├── husecd/                    # Linux 设备 A 守护进程
+│   ├── husecd/                    # Linux 本地 守护进程
 │   │   └── src/
 │   │       ├── main.rs            # 启动、配置加载、信号处理
 │   │       ├── uhid.rs            # /dev/uhid 虚拟 HID 设备
@@ -139,13 +156,14 @@ husec/
 │   │       ├── va.rs              # VirtualAuthenticator 实现
 │   │       ├── backends/hw.rs     # libfido2 物理后端
 │   │       ├── backends/sw.rs     # TPM2 软件后端
-│   │       ├── backends/remote.rs # 隧道客户端后端
+│   │       ├── backends/remote.rs # 经 web-bridge socket 的远程后端
 │   │       ├── backends/mock.rs   # 测试用模拟认证器
 │   │       ├── broker.rs          # 会话/审批/取消协调
 │   │       ├── ipc.rs             # Unix socket 控制面
 │   │       └── discovery.rs       # mDNS 浏览
 │   ├── husecctl/                  # CLI（配对、后端、策略、审计、诊断）
-│   └── husec-b/                   # Linux 调试版 B（服务端 + 审批 TTY）
+│   ├── husec-web-bridge/          # 普通用户运行：QUIC/TLS、配对、CTAP 转发
+│   └── husec-remote/                   # Linux 调试版 B（服务端 + 审批 TTY）
 ├── android/
 │   ├── app/src/main/java/dev/husec/authenticator/
 │   │   ├── tunnel/                # Rust 核心绑定、FGS、连接管理
@@ -157,7 +175,7 @@ husec/
 │   ├── deb/                       # 控制文件、postinst、systemd、udev、tmpfiles
 │   └── android/                   # release 签名配置说明
 └── tests/
-    ├── e2e/                       # A↔B 回环、libfido2 端到端脚本
+    ├── e2e/                       # 本地↔远程 回环、libfido2 端到端脚本
     ├── security/                  # SEC-001 抓包、SEC-002 日志扫描
     └── vectors/                   # 协议测试向量
 ```
@@ -197,9 +215,13 @@ pub trait AuthenticatorBackend: Send + Sync {
 
 `raw` 为**未经修改的原始 CTAP CBOR 字节**（INV-2、PR-F-001）。
 
-### 5.2 `husecd`（Linux 设备 A）
+### 5.2 `husecd`（Linux 本地）
 
-- **uhid.rs**：打开 `/dev/uhid`，`UHID_CREATE2` 注册 FIDO 用法页（`0xF1D0`）的 64 字节 IN/OUT 设备；处理 `UHID_OUTPUT` / `UHID_GET_REPORT` / `UHID_SET_REPORT` / `UHID_DESTROY`。
+- **uhid.rs**：使用 `uhid-virt` 注册 FIDO 用法页（`0xF1D0`）的 64 字节 IN/OUT 设备；
+  只维护报告描述符/VID/PID 和事件语义，事件字节布局交给安全封装。
+- **bridge.rs**：监听 `/run/husec/web-bridge.sock`（`0660 root:input`），与普通用户运行的
+  `husec-web-bridge` 做 JSON RPC。
+- **backends/remote.rs**：把远程 CTAP 转成 socket RPC，不持有 QUIC 连接。
 - **ctaphid.rs**：4 字节通道 ID、`INIT`/`PING`/`MSG`/`CANCEL`/`KEEPALIVE`/`ERROR`/`WINK`/`LOCK`；64 字节包，初始化包载荷 57B、续包 59B，最大消息 7609B；超时与 `ERR_MSG_TIMEOUT`。
 - **va.rs**：`handle_ctap(request, transport_ctx) -> response`，调用策略引擎 → 后端。远程不可达时立即返回 `CTAP1_ERR_OTHER` 并把 UI 错误码写入审计（FR-A-005）。
 - **broker.rs**：会话表（每通道一个）、进行中的操作、取消传播、审批状态、keepalive 定时器。
@@ -213,7 +235,7 @@ pub trait AuthenticatorBackend: Send + Sync {
 子命令（中文帮助文案）：
 `status` / `backends list|switch` / `pair start|confirm|cancel` / `peers list|revoke` / `policy show|set` / `audit tail|export` / `discover browse` / `selftest`。
 
-### 5.4 `husec-b`（Linux 调试版 B）
+### 5.4 `husec-remote`（Linux 调试版 B）
 
 复用 `husec-core` 的隧道服务端与软件认证器；审批在 TTY 交互（显示 RP ID、A 标识、允许粒度三选一）。用于本机回环 e2e 与 CI，不含 GUI。
 
@@ -246,18 +268,19 @@ pub trait AuthenticatorBackend: Send + Sync {
 - 按 RP 的惰性切换：若 `rp_rules[rp].force_backend` 指向非活动后端，且当前无进行中的 CTAP 操作，则切换活动后端并重建会话；否则 `POLICY_BLOCKED`。
 - `makeCredential` 只落到活动后端；写入凭据索引 `credential_id → {backend_type, backend_id, rp_id, created_at, discoverable}`。
 - `getAssertion`：有 `allowList` → 按索引判归属；归属后端 ≠ 活动后端 → `CTAP2_ERR_NO_CREDENTIALS` + 审计 `BACKEND_MISMATCH`。无 `allowList` → 仅活动后端且仅当其 `capabilities.rk` 为真。
-- `FR-P-004`：创建凭据到远程设备必须先经 A 侧用户显式授权（CLI 首次确认 + 策略 `allow_remote_create=true`），默认 `false`。
+- `FR-P-004`：创建凭据到远程设备必须先经 本地用户显式授权（CLI 首次确认 + 策略 `allow_remote_create=true`），默认 `false`。
 
 ---
 
 ## 8. 平台集成
 
-### 8.1 Linux（设备 A）
+### 8.1 Linux（本地）
 
 | 项 | 方案 |
 |---|---|
-| 设备节点 | `/dev/uhid`，udev 规则 `KERNEL=="uhid", MODE="0660", GROUP="husec"` |
-| 服务 | `husecd.service`：`User=husec`, `Group=husec`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateDevices=no`（需 uhid），`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` |
+| 设备节点 | `/dev/uhid`，udev 规则 `KERNEL=="uhid", MODE="0660", GROUP="input"`（复用系统已有组） |
+| 服务 | `husecd.service`：`User=root`, `Group=root`（可访问 `/dev/uhid` 与 TPM），`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` |
+| 网络桥 | `husec-web-bridge.service`（systemd --user）：普通用户运行 QUIC/TLS 与配对，经本地 socket 与守护进程交互 |
 | 状态目录 | `/var/lib/husec`（0700）、`/etc/husec/config.yaml`（0640）、`/run/husec`（0755）、`/var/log/husec` |
 | 物理密钥访问 | udev 附加规则将目标 hidraw 授权给 `husec` 组；或 `plugdev` 加入 |
 | 证书 | 首次启动用 `rcgen` 生成 P-256 自签证书，存 `/var/lib/husec/identity.pem`（0600） |
@@ -268,9 +291,11 @@ pub trait AuthenticatorBackend: Send + Sync {
 2. 每凭据：在 TPM 内生成 `ECC P-256` 签名密钥，导出 TPM2B_PRIVATE/BLOB 存库（受 SRK 保护，脱离本机不可用）。
 3. 签名：`Esys_Sign` 在 TPM 内完成，应用只拿签名结果。
 4. UV：主 PIN 经 PBKDF2 派生后作为 TPM 对象 auth，失败计数由 TPM DA 锁定（默认 32 次）实现防爆破。备用 UP 通道：`husecctl` 交互确认（仅 UP，不冒充 UV，若 RP 要求 UV 则返回 `CTAP2_ERR_UV_BLOCKED`）。
-5. 无常驻 TPM 时（如 CI）：编译期 feature `sw-fallback`，使用 machine-id 派生密钥 + AES-256-GCM 封装文件，**仅在显式配置 `allow_insecure_fallback=true` 时启用**，启动时在 UI/CLI 打印警告。默认关闭，避免违背 SR-007。
+5. 无 TPM 时：使用 device-secret + machine-id 派生密钥的 AES-256-GCM 封装文件。
+   `key_store: file` 可直接显式选择；`key_store: tpm` 时默认自动回退（`allow_insecure_fallback: true`），
+   启动打印警告，并通过 `husecctl confirm-backend` 要求确认。
 
-### 8.3 Android（设备 B）
+### 8.3 Android（远程认证端）
 
 | 项 | 方案 |
 |---|---|
@@ -286,7 +311,7 @@ pub trait AuthenticatorBackend: Send + Sync {
 ## 9. 配对与信任
 
 1. B 开启配对窗口（120s），显示 6 位码（每 30s 刷新，一次性）。
-2. A 侧 `husecctl pair start quic://<B>:8443` → 建立 QUIC（首次为"未固定"模式，证书指纹临时接受）。
+2. 本地 `husecctl pair start quic://<B>:8443` → 建立 QUIC（首次为"未固定"模式，证书指纹临时接受）。
 3. A 输入 6 位码 → 双方基于 **TLS exporter + 双方 nonce + 码** 计算配对证明（详见 PROTOCOL §4），双向校验。
 4. 双方展示对端证书指纹（SHA-256/SPKI）供人工核对；B 要求点击确认。
 5. 双方写入 `pairings(peer_id, spki_sha256, label, created_at, last_seen)`。
@@ -309,56 +334,65 @@ pub trait AuthenticatorBackend: Send + Sync {
 
 ---
 
-## 11. 配置 schema（两端口径统一）
+## 11. 配置 schema（本地与远程端）
 
 ```yaml
-# /etc/husec/config.yaml —— 设备 A
+# /etc/husec/config.yaml —— 本地
 version: 1
-device_a:
-  virtual_authenticator:
-    enabled: true
-    transports: ["usb", "internal", "hybrid"]
-    max_ctaphid_message: 7609
-    approval_keepalive_ms: 80
-  active_backend: "remote"          # hardware | software | remote
-  policy:
-    allow_remote_create: false
-    fallback_order: ["remote", "software", "hardware"]
-    rp_rules:
-      "example.com": { allow_remote: true, require_uv: true }
-  discovery:
-    mdns_enabled: true
-    service_type: "_remotefido._tcp.local"
-  manual_peers:
-    - id: "device-b-study"
-      endpoint: "quic://192.168.1.20:8443"
-      pinned_spki_sha256: "base64:..."
-  tunnel:
-    max_frame_payload: 32768
-    idle_timeout_s: 300
-    session_max_s: 43200
-  storage:
-    state_dir: "/var/lib/husec"
-    audit_dir: "/var/log/husec"
+virtual_authenticator:
+  enabled: true
+  transports: ["usb", "internal", "hybrid"]
+  max_ctaphid_message: 7609
+  approval_keepalive_ms: 80
+active_backend: "remote"          # hardware | software | remote
+policy:
+  allow_remote_create: false
+  fallback_order: ["remote", "software", "hardware"]
+  rp_rules:
+    "example.com": { allow_remote: true, require_uv: true }
+discovery:
+  mdns_enabled: true
+  service_type: "_remotefido._tcp.local"
+manual_peers:
+  - id: "remote-study"
+    endpoint: "quic://192.168.1.20:8443"
+    pinned_spki_sha256: "base64:..."
+tunnel:
+  max_frame_payload: 32768
+  idle_timeout_s: 300
+  session_max_s: 43200
+  bridge_socket: "/run/husec/web-bridge.sock"
+software:
+  key_store: "file"               # file（默认）| tpm
+  allow_insecure_fallback: true
+storage:
+  state_dir: "/var/lib/husec"
+  audit_dir: "/var/log/husec"
 ```
 
 ```yaml
-# 设备 B（Linux 调试版）
+# /etc/husec/remote.yaml —— 远程认证端（Linux 调试版）
 version: 1
-device_b:
-  tunnel_server:
-    listen: "0.0.0.0:8443"
-    identity: "/var/lib/husec-b/identity.pem"
-  approval:
-    mode: "per_request"             # per_request | per_session | remember
-    show_rp_id: true
-    timeout_s: 60
-  backends:
-    software:
-      enabled: true
-      key_store: "os_keychain"      # Linux: tpm2；Android: keystore
-    hardware:
-      enabled: false                # P1
+listen: "0.0.0.0:8443"
+identity: "/var/lib/husec-remote/identity.pem"
+max_frame_payload: 32768
+idle_timeout_s: 300
+approval:
+  mode: "per_request"             # per_request | per_session | remember
+  show_rp_id: true
+  timeout_s: 60
+backends:
+  software:
+    enabled: true
+    key_store: "os_keychain"      # Linux: tpm2；Android: keystore
+  hardware:
+    enabled: false                # P1
+discovery:
+  mdns_enabled: true
+  service_type: "_remotefido._tcp.local"
+storage:
+  state_dir: "/var/lib/husec-remote"
+  audit_dir: "/var/log/husec-remote"
 ```
 
 配置解析：未知字段报错（防拼写错误导致安全项静默失效）；`version` 不匹配拒绝启动。
@@ -370,8 +404,8 @@ device_b:
 | 里程碑 | 交付物 | 验收映射 | 退出条件 |
 |---|---|---|---|
 | **M1** | `husec-core` 帧/错误码/CBOR；`husecd` uhid + CTAPHID；物理后端（libfido2）；TPM 软件后端；`husecctl status/selftest` | AC-001、AC-006、AC-007 | `fido2-cred`/`fido2-assert` 对虚拟 hidraw 成功；拔密钥返回 `CTAP1_ERR_OTHER` 且不挂起；密钥扫描无明文私钥 |
-| **M2** | QUIC 传输 + 证书固定 + 会话绑定；DATA/CONTROL 帧；远程后端；`husec-b` 最小服务端 | AC-002、AC-003、SEC-001 | 本机 A↔B 完成注册与断言；tcpdump/tshark 无明文 CTAP 字段 |
-| **M3** | 序号与重放拒绝、上下文交叉校验、B 侧独立 UV/UP、审批 UI、取消与超时 | AC-004、AC-005、SEC-003、SEC-005 | 伪造批准标志被拒；重复/跳号/跨 RP 帧被拒并关闭会话 |
+| **M2** | QUIC 传输 + 证书固定 + 会话绑定；DATA/CONTROL 帧；远程后端；`husec-remote` 最小服务端 | AC-002、AC-003、SEC-001 | 本地↔远程完成注册与断言；tcpdump/tshark 无明文 CTAP 字段 |
+| **M3** | 序号与重放拒绝、上下文交叉校验、远程端独立 UV/UP、审批 UI、取消与超时 | AC-004、AC-005、SEC-003、SEC-005 | 伪造批准标志被拒；重复/跳号/跨 RP 帧被拒并关闭会话 |
 | **M4** | mDNS、配对（6 位码 + 固定）、撤销、策略引擎、审计日志、`husecctl` 全命令 | AC-008、AC-009、AC-010 | 伪造 mDNS 候选不获信任；撤销后旧会话立即失效 |
 | **M5** | Android App 全功能、release APK、`.deb` + systemd + udev、e2e/安全测试套件、AC/SEC 报告 | 全量 | 全部 AC/SEC 通过，报告归档 `docs/acceptance/` |
 
@@ -383,7 +417,7 @@ device_b:
 |---|---|---|
 | 单元 | 帧编解码、长度上限、序号窗口、CBOR 严格解析、AAD 交叉校验、HKDF 向量 | `cargo test` |
 | 协议一致性 | 双 `husec-core` 回环；错误路径（版本降级、握手篡改、证书指纹不符） | `tests/vectors` |
-| 集成 | `husec-b` + `husecd` 在本机通过 `quic://127.0.0.1` 完整流程 | `tests/e2e` |
+| 集成 | `husec-remote` + `husecd` 在本机通过 `quic://127.0.0.1` 完整流程 | `tests/e2e` |
 | 端到端 | 真实浏览器/libfido2 对虚拟 hidraw 的注册与断言 | `fido2-cred`、`fido2-assert`、Playwright(Chromium) |
 | 安全 | 重放、乱序、跨 RP、超长帧、伪造批准、撤销后重连、密钥脱机 | `tests/security` |
 | 静态 | `cargo clippy -D warnings`、`cargo deny`（依赖许可/漏洞）、`detekt`/`ktlint` | CI |
@@ -429,7 +463,7 @@ device_b:
 1. Android `minSdk 29` / `targetSdk 35`（默认）
 2. `.deb` 目标发行版 Debian 12 / Ubuntu 22.04+（默认）
 3. 项目许可证：Apache-2.0（默认）
-4. 二进制/包名：`husecd`、`husecctl`、`husec-b`、`dev.husec.authenticator`（默认）
+4. 二进制/包名：`husecd`、`husecctl`、`husec-remote`、`dev.husec.authenticator`（默认）
 5. mDNS 用 `mdns-sd`（默认，无 avahi 依赖）
 6. 审计保留 90 天、单文件 20 MiB（默认）
 7. 初始化 git 并按里程碑分批提交（默认）

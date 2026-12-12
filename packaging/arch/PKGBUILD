@@ -1,0 +1,81 @@
+# Maintainer: RemoteFIDO Project <noreply@example.invalid>
+pkgname=husec
+pkgver=0.1.0
+pkgrel=3
+pkgdesc='Cross-network FIDO2 authenticator with a Linux virtual CTAP2 device'
+arch=('x86_64')
+url='https://github.com/huzerovo/husec'
+license=('Apache-2.0')
+# ring / bundled SQLite 在当前工具链与默认 LTO 下链接失败；
+# 与 Cargo.toml 的 thin LTO 配置配合，关闭 makepkg 注入的 LTO。
+options=('!lto' '!debug')
+depends=('glibc' 'systemd' 'tpm2-tss')
+# uhidrs-sys 使用 bindgen 生成 UHID 事件绑定，需要 libclang；tss-esapi 需要 pkgconf。
+makedepends=('cargo' 'clang' 'pkgconf')
+backup=('etc/husec/config.yaml' 'etc/husec/remote.yaml')
+install=husec.install
+
+# 本地源码构建：PKGBUILD 位于 packaging/arch，仓库根目录是上两级。
+_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+build() {
+    cd "$_repo"
+    cargo build --locked --release \
+        -p husecd -p husecctl -p husec-remote -p husec-web-bridge
+}
+
+check() {
+    cd "$_repo"
+    cargo test --locked --release --workspace
+}
+
+package() {
+    cd "$_repo"
+
+    install -Dm755 target/release/husecd \
+        "$pkgdir/usr/bin/husecd"
+    install -Dm755 target/release/husecctl \
+        "$pkgdir/usr/bin/husecctl"
+    install -Dm755 target/release/husec-remote \
+        "$pkgdir/usr/bin/husec-remote"
+    install -Dm755 target/release/husec-web-bridge \
+        "$pkgdir/usr/bin/husec-web-bridge"
+
+    # 配置（备份文件；升级时保留本地修改）
+    install -Dm640 packaging/deb/husec/etc/husec/config.yaml \
+        "$pkgdir/etc/husec/config.yaml"
+    install -Dm640 packaging/deb/husec/etc/husec/remote.yaml \
+        "$pkgdir/etc/husec/remote.yaml"
+
+    # systemd：守护进程为系统服务（root），网络桥为用户服务（普通用户）
+    install -Dm644 packaging/deb/husec/lib/systemd/system/husecd.service \
+        "$pkgdir/usr/lib/systemd/system/husecd.service"
+    install -Dm644 packaging/deb/husec/lib/systemd/system/husec-remote.service \
+        "$pkgdir/usr/lib/systemd/system/husec-remote.service"
+    install -Dm644 packaging/deb/husec/usr/lib/systemd/user/husec-web-bridge.service \
+        "$pkgdir/usr/lib/systemd/user/husec-web-bridge.service"
+
+    # udev：uhid 使用系统已有 input 组；虚拟 hidraw 走 logind ACL
+    install -Dm644 packaging/deb/husec/lib/udev/rules.d/60-husec.rules \
+        "$pkgdir/usr/lib/udev/rules.d/60-husec.rules"
+
+    install -Dm644 packaging/arch/husec.sysusers \
+        "$pkgdir/usr/lib/sysusers.d/husec.conf"
+    install -Dm644 packaging/arch/husec.tmpfiles \
+        "$pkgdir/usr/lib/tmpfiles.d/husec.conf"
+
+    # 文档
+    install -Dm644 README.md \
+        "$pkgdir/usr/share/doc/husec/README.md"
+    install -Dm644 docs/PROTOCOL.md \
+        "$pkgdir/usr/share/doc/husec/PROTOCOL.md"
+    install -Dm644 docs/USER_MANUAL.md \
+        "$pkgdir/usr/share/doc/husec/USER_MANUAL.md"
+    install -Dm644 docs/DEVELOPER_MANUAL.md \
+        "$pkgdir/usr/share/doc/husec/DEVELOPER_MANUAL.md"
+
+    install -Dm644 packaging/deb/husec/etc/husec/config.yaml \
+        "$pkgdir/usr/share/husec/config.yaml.example"
+    install -Dm644 packaging/deb/husec/etc/husec/remote.yaml \
+        "$pkgdir/usr/share/husec/remote.yaml.example"
+}

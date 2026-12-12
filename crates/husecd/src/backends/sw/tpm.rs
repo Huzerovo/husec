@@ -14,26 +14,21 @@ use tss_esapi::interface_types::ecc::EccCurve;
 use tss_esapi::interface_types::key_bits::AesKeyBits;
 use tss_esapi::interface_types::resource_handles::Hierarchy;
 use tss_esapi::structures::{
-    Digest, EccScheme, HashScheme, Public, PublicBuilder, PublicEccParametersBuilder,
-    SignatureScheme, SymmetricDefinitionObject,
+    EccScheme, HashScheme, Public, PublicBuilder, PublicEccParametersBuilder, SignatureScheme,
+    SymmetricDefinitionObject,
 };
 use tss_esapi::tcti_ldr::{DeviceConfig, TctiNameConf};
 use tss_esapi::traits::{Marshall, UnMarshall};
 use tss_esapi::Context;
 
-use husec_core::authn::keystore::SoftwareKeyStore;
-
 pub struct TpmKeyStore {
     dir: PathBuf,
-    /// 无法使用 TPM 签名时的兜底（仅在显式配置时使用）。
-    fallback: Option<SoftwareKeyStore>,
 }
 
 impl TpmKeyStore {
     pub fn open(state_dir: &Path) -> Result<Self, String> {
         let store = Self {
             dir: state_dir.join("tpm-keys"),
-            fallback: None,
         };
         std::fs::create_dir_all(&store.dir).map_err(|e| format!("创建 TPM 密钥目录失败: {e}"))?;
         // 自检：能创建 primary 并加载签名密钥
@@ -155,25 +150,24 @@ impl CredentialKeyStore for TpmKeyStore {
     }
 
     fn sign(&self, cred_id: &[u8], message: &[u8], _require_uv: bool) -> Result<Vec<u8>, String> {
-        let raw = std::fs::read(self.path_for(cred_id)).map_err(|_| "TPM 密钥不存在".to_string())?;
+        let raw =
+            std::fs::read(self.path_for(cred_id)).map_err(|_| "TPM 密钥不存在".to_string())?;
         let v: serde_json::Value =
             serde_json::from_slice(&raw).map_err(|e| format!("TPM 密钥文件损坏: {e}"))?;
-        let priv_bytes = base64_decode(
-            v.get("priv")
-                .and_then(|x| x.as_str())
-                .ok_or("缺少 priv")?,
-        )?;
+        let priv_bytes = base64_decode(v.get("priv").and_then(|x| x.as_str()).ok_or("缺少 priv")?)?;
         let pub_bytes = base64_decode(v.get("pub").and_then(|x| x.as_str()).ok_or("缺少 pub")?)?;
 
         let private = tss_esapi::structures::Private::try_from(priv_bytes)
             .map_err(|e| format!("TPM 私钥封装解析失败: {e}"))?;
-        let public = Public::unmarshall(&pub_bytes)
-            .map_err(|e| format!("TPM 公钥解析失败: {e}"))?;
+        let public =
+            Public::unmarshall(&pub_bytes).map_err(|e| format!("TPM 公钥解析失败: {e}"))?;
 
         let _ = Sha256::digest(message);
         let signature = with_primary(|ctx, primary| {
             let handle = ctx
-                .execute_with_nullauth_session(|ctx| ctx.load(primary, private.clone(), public.clone()))
+                .execute_with_nullauth_session(|ctx| {
+                    ctx.load(primary, private.clone(), public.clone())
+                })
                 .map_err(|e| format!("TPM 加载密钥失败: {e}"))?;
             let (digest, ticket) = ctx
                 .hash(
@@ -202,8 +196,8 @@ impl CredentialKeyStore for TpmKeyStore {
         };
         let r = pad32(ecc.signature_r().value());
         let s = pad32(ecc.signature_s().value());
-        let sig = p256::ecdsa::Signature::from_scalars(r, s)
-            .map_err(|e| format!("签名分量非法: {e}"))?;
+        let sig =
+            p256::ecdsa::Signature::from_scalars(r, s).map_err(|e| format!("签名分量非法: {e}"))?;
         Ok(sig.to_der().as_bytes().to_vec())
     }
 

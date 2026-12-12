@@ -1,4 +1,4 @@
-# Android 设备 B
+# Android 远程认证端
 
 RemoteFIDO 的远程认证器端。核心协议（QUIC 隧道、CTAP2 引擎、审计）由 Rust 实现，
 通过 **UniFFI** 暴露给 Kotlin；Android 只负责 UI、Keystore 与生物识别。
@@ -86,6 +86,6 @@ keyPassword=...
 
 ## 6. 已知限制
 
-- Android 无法充当设备 A（系统不提供对外扮演 FIDO 认证器的 API）。
+- Android 无法充当本地（系统不提供对外扮演 FIDO 认证器的 API）。
 - 首版仅支持 ES256；RS256 请求返回 `CTAP2_ERR_UNSUPPORTED_ALGORITHM`。
 - 跨网络 NAT 穿透不在范围内：A 必须能直连 B 的 UDP 8443。

@@ -24,14 +24,12 @@ use serde_json::json;
 /// 跨语言错误类型。
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum HusecError {
-    #[error("{message}")]
-    Message { message: String },
+    #[error("{detail}")]
+    Message { detail: String },
 }
 
 fn err(msg: impl Into<String>) -> HusecError {
-    HusecError::Message {
-        message: msg.into(),
-    }
+    HusecError::Message { detail: msg.into() }
 }
 
 /// 平台密钥回调（Kotlin 实现）。
@@ -41,7 +39,12 @@ pub trait PlatformKeyStore: Send + Sync {
     fn generate(&self, cred_id: Vec<u8>) -> Result<PlatformKey, HusecError>;
     /// 在 Keystore/TEE 内签名；`require_uv = true` 时必须触发生物识别。
     /// 返回 ASN.1 DER 编码的签名。
-    fn sign(&self, cred_id: Vec<u8>, message: Vec<u8>, require_uv: bool) -> Result<Vec<u8>, HusecError>;
+    fn sign(
+        &self,
+        cred_id: Vec<u8>,
+        message: Vec<u8>,
+        require_uv: bool,
+    ) -> Result<Vec<u8>, HusecError>;
     fn delete(&self, cred_id: Vec<u8>) -> Result<(), HusecError>;
     /// 设备是否提供强生物识别。
     fn uv_available(&self) -> bool;
@@ -60,7 +63,10 @@ struct ForeignKeyStore {
 
 impl CredentialKeyStore for ForeignKeyStore {
     fn generate(&self, cred_id: &[u8]) -> Result<CoseKey, String> {
-        let key = self.inner.generate(cred_id.to_vec()).map_err(|e| e.to_string())?;
+        let key = self
+            .inner
+            .generate(cred_id.to_vec())
+            .map_err(|e| e.to_string())?;
         Ok(CoseKey {
             alg: key.alg,
             crv: 1,
@@ -76,7 +82,9 @@ impl CredentialKeyStore for ForeignKeyStore {
     }
 
     fn delete(&self, cred_id: &[u8]) -> Result<(), String> {
-        self.inner.delete(cred_id.to_vec()).map_err(|e| e.to_string())
+        self.inner
+            .delete(cred_id.to_vec())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -130,10 +138,6 @@ impl AndroidApproval {
             counter: Mutex::new(1),
             uv_capable: AtomicBool::new(uv_capable),
         }
-    }
-
-    fn set_uv_capable(&self, v: bool) {
-        self.uv_capable.store(v, Ordering::SeqCst);
     }
 
     fn resolve(&self, id: u64, allow: bool, uv_done: bool) -> bool {
@@ -229,7 +233,11 @@ impl ApprovalProvider for AndroidApproval {
         let outcome = match rx.recv_timeout(req.timeout) {
             Ok((allowed, uv_done)) => {
                 if allowed {
-                    let uv = if req.uv_required { uv_done && uv_capable } else { uv_done };
+                    let uv = if req.uv_required {
+                        uv_done && uv_capable
+                    } else {
+                        uv_done
+                    };
                     if req.uv_required && !uv {
                         ApprovalOutcome::denied()
                     } else {
@@ -403,7 +411,11 @@ impl AuthnServer {
             }
         });
 
-        audit.write(&crate::audit::AuditEvent::new("b->a", "server_start", "ok"));
+        audit.write(&crate::audit::AuditEvent::new(
+            "remote->local",
+            "server_start",
+            "ok",
+        ));
 
         Ok(Arc::new(Self {
             identity_fp: hex::encode(my_fp),
@@ -510,8 +522,11 @@ impl AuthnServer {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.endpoint.close(0u32.into(), b"stop");
-        self.audit
-            .write(&crate::audit::AuditEvent::new("b->a", "server_stop", "ok"));
+        self.audit.write(&crate::audit::AuditEvent::new(
+            "remote->local",
+            "server_stop",
+            "ok",
+        ));
     }
 }
 

@@ -1,4 +1,4 @@
-//! mDNS/DNS-SD 广播（设备 B）。
+//! mDNS/DNS-SD 广播（远程认证端）。
 //!
 //! TXT 记录只包含协议版本、实例 ID、能力位（FR-D-002），不含任何用户/设备身份信息。
 
@@ -10,7 +10,7 @@ pub struct Advertiser {
 }
 
 impl Advertiser {
-    /// `host` 需以 `.` 结尾，例如 `husec-b.local.`。
+    /// `host` 需以 `.` 结尾，例如 `husec-remote.local.`。
     pub fn start(
         service_type: &str,
         instance: &str,

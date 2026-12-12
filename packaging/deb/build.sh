@@ -11,7 +11,7 @@ OUT="$ROOT/target/deb"
 
 cd "$ROOT"
 echo "==> 编译 release 二进制"
-cargo build --release -p husecd -p husecctl -p husec-b
+cargo build --release -p husecd -p husecctl -p husec-remote -p husec-web-bridge
 
 echo "==> 组装包目录"
 rm -rf "$STAGE"
@@ -19,9 +19,11 @@ mkdir -p "$STAGE"
 cp -r "$ROOT/packaging/deb/husec/." "$STAGE/"
 install -Dm755 "$ROOT/target/release/husecd" "$STAGE/usr/bin/husecd"
 install -Dm755 "$ROOT/target/release/husecctl" "$STAGE/usr/bin/husecctl"
-install -Dm755 "$ROOT/target/release/husec-b" "$STAGE/usr/bin/husec-b"
+install -Dm755 "$ROOT/target/release/husec-remote" "$STAGE/usr/bin/husec-remote"
+install -Dm755 "$ROOT/target/release/husec-web-bridge" "$STAGE/usr/bin/husec-web-bridge"
 
 install -Dm644 "$STAGE/etc/husec/config.yaml" "$STAGE/usr/share/husec/config.yaml.example"
+install -Dm644 "$STAGE/etc/husec/remote.yaml" "$STAGE/usr/share/husec/remote.yaml.example"
 install -Dm644 "$ROOT/README.md" "$STAGE/usr/share/doc/husec/README.md"
 install -Dm644 "$ROOT/docs/PROTOCOL.md" "$STAGE/usr/share/doc/husec/PROTOCOL.md"
 

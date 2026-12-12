@@ -131,10 +131,7 @@ impl PolicyEngine {
     }
 
     pub fn config(&self) -> PolicyConfig {
-        self.cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn update_config(&self, cfg: PolicyConfig) {
@@ -161,7 +158,9 @@ impl PolicyEngine {
         };
         for (pattern, rule) in &cfg.rp_rules {
             if rp.eq_ignore_ascii_case(pattern)
-                || rp.to_ascii_lowercase().ends_with(&format!(".{}", pattern.to_ascii_lowercase()))
+                || rp
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{}", pattern.to_ascii_lowercase()))
             {
                 return rule.clone();
             }

@@ -3,7 +3,6 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-
 use crate::crypto;
 use crate::error::TunnelError;
 use crate::proto::control::{ApprovalMode, ControlMessage};
@@ -98,7 +97,7 @@ impl Default for ClientOptions {
             connect_timeout: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(5),
             caps: 0,
-            peer_id: "device-b".into(),
+            peer_id: "remote".into(),
         }
     }
 }
@@ -328,7 +327,9 @@ pub async fn pair(
         .map_err(|_| TunnelError::PairingFailed)?
         .map_err(|_| TunnelError::PairingFailed)?;
     let mut io = FrameIo::new(conn.clone(), send, recv, 8192);
-    let my_fp = identity.fingerprint().map_err(|_| TunnelError::PairingFailed)?;
+    let my_fp = identity
+        .fingerprint()
+        .map_err(|_| TunnelError::PairingFailed)?;
     let a_nonce = random32();
 
     io.write(&Frame::control(
@@ -382,7 +383,7 @@ pub async fn pair(
 
     let prove_b = io.read_timeout(timeout).await?;
     let proof_b = match ControlMessage::decode(&prove_b.payload)? {
-        ControlMessage::PairProve { side, proof } if side == b'B' => proof,
+        ControlMessage::PairProve { side: b'B', proof } => proof,
         ControlMessage::PairResult { ok: false, .. } => return Err(TunnelError::PairingFailed),
         _ => return Err(TunnelError::PairingFailed),
     };
@@ -394,7 +395,9 @@ pub async fn pair(
     }
 
     // 等待 B 侧用户确认
-    let result = io.read_timeout(timeout.max(Duration::from_secs(90))).await?;
+    let result = io
+        .read_timeout(timeout.max(Duration::from_secs(90)))
+        .await?;
     match ControlMessage::decode(&result.payload)? {
         ControlMessage::PairResult { ok: true, .. } => {}
         _ => return Err(TunnelError::PairingFailed),

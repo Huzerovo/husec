@@ -57,7 +57,10 @@ impl CoseKey {
 
     pub fn from_verifying_key(vk: &VerifyingKey) -> Self {
         let point = vk.to_encoded_point(false);
-        Self::es256(point.x().expect("非压缩点含 x").to_vec(), point.y().expect("非压缩点含 y").to_vec())
+        Self::es256(
+            point.x().expect("非压缩点含 x").to_vec(),
+            point.y().expect("非压缩点含 y").to_vec(),
+        )
     }
 }
 
@@ -117,7 +120,8 @@ impl SoftwareKeyStore {
         hk.expand(b"husec/1 soft key wrap", &mut key)
             .map_err(|_| "派生包装密钥失败".to_string())?;
 
-        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化 AES-GCM 失败".to_string())?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化 AES-GCM 失败".to_string())?;
         key.zeroize();
         Ok(Self { dir, cipher })
     }
@@ -127,7 +131,8 @@ impl SoftwareKeyStore {
     }
 
     fn load_signing_key(&self, cred_id: &[u8]) -> Result<SigningKey, String> {
-        let raw = std::fs::read(self.path_for(cred_id)).map_err(|_| "凭据密钥不存在".to_string())?;
+        let raw =
+            std::fs::read(self.path_for(cred_id)).map_err(|_| "凭据密钥不存在".to_string())?;
         let file: SealedKeyFile =
             serde_json::from_slice(&raw).map_err(|e| format!("密钥文件损坏: {e}"))?;
         let nonce = b64(&file.nonce_b64)?;
@@ -171,7 +176,10 @@ impl CredentialKeyStore for SoftwareKeyStore {
             ct_b64: base64::engine::general_purpose::STANDARD.encode(ct),
         };
         let path = self.path_for(cred_id);
-        write_secret(&path, &serde_json::to_vec(&file).map_err(|e| e.to_string())?)?;
+        write_secret(
+            &path,
+            &serde_json::to_vec(&file).map_err(|e| e.to_string())?,
+        )?;
         Ok(CoseKey::from_verifying_key(&vk))
     }
 

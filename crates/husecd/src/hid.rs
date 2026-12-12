@@ -12,7 +12,10 @@ pub enum HidAction {
     /// 直接回送输入报告。
     Reply(Vec<[u8; 64]>),
     /// 需要在运行时异步处理一个 CTAP2 请求。
-    Ctap { cid: u32, request: Vec<u8> },
+    Ctap {
+        cid: u32,
+        request: Vec<u8>,
+    },
     None,
 }
 
@@ -44,7 +47,10 @@ impl HidServer {
 
         if cid == BROADCAST_CID {
             if head != cmd::INIT {
-                return HidAction::Reply(vec![error_packet(BROADCAST_CID, ctaphid::err::INVALID_CHANNEL)]);
+                return HidAction::Reply(vec![error_packet(
+                    BROADCAST_CID,
+                    ctaphid::err::INVALID_CHANNEL,
+                )]);
             }
             return self.handle_init(report);
         }
@@ -94,9 +100,13 @@ impl HidServer {
         payload.push(0);
         payload.push(0);
         payload.push(0x05); // 能力位：WINK + CBOR
-        // 规范要求 INIT 响应在与请求相同的通道上返回（广播 INIT → 广播 CID），
-        // 新分配的 CID 仅出现在 payload 中；libfido2 依赖该行为。
-        let reply_cid = if req_cid == BROADCAST_CID { BROADCAST_CID } else { cid };
+                            // 规范要求 INIT 响应在与请求相同的通道上返回（广播 INIT → 广播 CID），
+                            // 新分配的 CID 仅出现在 payload 中；libfido2 依赖该行为。
+        let reply_cid = if req_cid == BROADCAST_CID {
+            BROADCAST_CID
+        } else {
+            cid
+        };
         let packets = ctaphid::encode(reply_cid, cmd::INIT, &payload).unwrap_or_default();
         HidAction::Reply(packets)
     }
@@ -131,8 +141,12 @@ pub fn cbor_packets(cid: u32, response: &[u8]) -> Vec<[u8; 64]> {
 }
 
 pub fn keepalive_packets(cid: u32) -> Vec<[u8; 64]> {
-    ctaphid::encode(cid, cmd::KEEPALIVE, &[husec_core::ctaphid::keepalive::UPNEEDED])
-        .unwrap_or_default()
+    ctaphid::encode(
+        cid,
+        cmd::KEEPALIVE,
+        &[husec_core::ctaphid::keepalive::UPNEEDED],
+    )
+    .unwrap_or_default()
 }
 
 pub fn error_packet(cid: u32, code: u8) -> [u8; 64] {

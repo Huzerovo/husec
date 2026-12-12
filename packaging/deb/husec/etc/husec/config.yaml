@@ -1,43 +1,55 @@
-# RemoteFIDO 设备 A 配置
+# RemoteFIDO 本地认证器配置
 version: 1
-device_a:
-  virtual_authenticator:
-    enabled: true
-    transports: ["usb", "internal", "hybrid"]
-    max_ctaphid_message: 7609
-    approval_keepalive_ms: 80
-  active_backend: "software"
-  policy:
-    default_backend: "software"
-    fallback_order: ["remote", "software", "hardware"]
-    allow_remote_create: false
-    rp_rules:
-      "example.com":
-        allow_remote: true
-        require_uv: true
-  discovery:
-    mdns_enabled: true
-    service_type: "_remotefido._tcp.local."
-  manual_peers:
-    - id: "device-b-phone"
-      endpoint: "quic://192.168.1.20:8443"
-      pinned_spki_sha256: null
-      label: "我的手机"
-  tunnel:
-    max_frame_payload: 32768
-    idle_timeout_s: 300
-    session_max_s: 43200
-    approval_timeout_s: 60
-    connect_timeout_s: 5
-  software:
-    key_store: "tpm"
-    allow_insecure_fallback: false
-  approval:
-    auto_approve: false
-    auto_approve_uv: false
-    timeout_s: 60
-  storage:
-    state_dir: "/var/lib/husec"
-    audit_dir: "/var/log/husec"
-    audit_retention_days: 90
-    audit_max_bytes: 20971520
+
+virtual_authenticator:
+  enabled: true
+  transports: ["usb", "internal", "hybrid"]
+  max_ctaphid_message: 7609
+  approval_keepalive_ms: 80
+
+active_backend: "software"
+
+policy:
+  default_backend: "software"
+  fallback_order: ["remote", "software", "hardware"]
+  allow_remote_create: false
+  rp_rules:
+    "example.com":
+      allow_remote: true
+      require_uv: true
+
+discovery:
+  mdns_enabled: true
+  service_type: "_remotefido._tcp.local."
+
+manual_peers:
+  - id: "remote-phone"
+    endpoint: "quic://192.168.1.20:8443"
+    pinned_spki_sha256: null
+    label: "我的手机"
+
+tunnel:
+  max_frame_payload: 32768
+  idle_timeout_s: 300
+  session_max_s: 43200
+  approval_timeout_s: 60
+  connect_timeout_s: 5
+  # 用户级网络桥的本地 socket
+  bridge_socket: "/run/husec/web-bridge.sock"
+
+software:
+  # file（默认，机器绑定封装）/ tpm（TPM2）
+  key_store: "file"
+  # 仅当 key_store=tpm 且 TPM 不可用时生效
+  allow_insecure_fallback: true
+
+approval:
+  auto_approve: false
+  auto_approve_uv: false
+  timeout_s: 60
+
+storage:
+  state_dir: "/var/lib/husec"
+  audit_dir: "/var/log/husec"
+  audit_retention_days: 90
+  audit_max_bytes: 20971520

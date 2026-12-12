@@ -3,10 +3,13 @@
 *.rs.bk
 *.swp
 .DS_Store
+.idea/
+android/.idea/
 android/.gradle
 android/local.properties
 android/app/build
 android/build
+android/app/src/main/jniLibs
 android/*.keystore
 android/keystore.properties
 packaging/deb/husec/DEBIAN/husec*.deb

@@ -2,86 +2,90 @@
 # 经隧道验证完整 CTAP2 流程（makeCredential → getAssertion → 验签）。
 #
 # 依赖：python3 + cbor2 + cryptography（仅测试用）。
-# 断言：凭据只存在于设备 B；设备 A 的本地库为空（证明未走回退路径）。
+# 断言：凭据只存在于远程认证端；本地凭据库为空（证明未走回退路径）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TMP="$(mktemp -d /tmp/husec-tunnel.XXXXXX)"
 PORT="${HUSEC_E2E_PORT:-19443}"
-A_PID=""; B_PID=""
+LOCAL_PID=""; REMOTE_PID=""; BR_PID=""
 
 cleanup() {
     set +e
-    [ -n "$A_PID" ] && kill "$A_PID" 2>/dev/null
-    [ -n "$B_PID" ] && kill "$B_PID" 2>/dev/null
+    [ -n "$LOCAL_PID" ] && kill "$LOCAL_PID" 2>/dev/null
+    [ -n "$REMOTE_PID" ] && kill "$REMOTE_PID" 2>/dev/null
+    [ -n "$BR_PID" ] && kill "$BR_PID" 2>/dev/null
     wait 2>/dev/null
     echo "==> 日志保留于 $TMP"
 }
 trap cleanup EXIT
 
-mkdir -p "$TMP/a-state" "$TMP/b-state"
+mkdir -p "$TMP/local-state" "$TMP/remote-state"
 
-cat > "$TMP/a.yaml" <<YAML
+cat > "$TMP/local.yaml" <<YAML
 version: 1
-device_a:
-  virtual_authenticator: { enabled: true, uhid_path: "/dev/uhid" }
-  active_backend: "remote"
-  policy:
-    default_backend: "remote"
-    fallback_order: ["remote", "software"]
-    allow_remote_create: true
-  discovery: { mdns_enabled: false }
-  manual_peers:
-    - id: "device-b"
-      endpoint: "quic://127.0.0.1:$PORT"
-  software: { key_store: "file", allow_insecure_fallback: true }
-  approval: { auto_approve: true, auto_approve_uv: true }
-  storage: { state_dir: "$TMP/a-state", audit_dir: "$TMP/a-log" }
+virtual_authenticator: { enabled: true, uhid_path: "/dev/uhid" }
+active_backend: "remote"
+policy:
+  default_backend: "remote"
+  fallback_order: ["remote", "software"]
+  allow_remote_create: true
+discovery: { mdns_enabled: false }
+manual_peers:
+  - id: "remote"
+    endpoint: "quic://127.0.0.1:$PORT"
+software: { key_store: "file", allow_insecure_fallback: true }
+approval: { auto_approve: true, auto_approve_uv: true }
+tunnel:
+  bridge_socket: "$TMP/web.sock"
+storage: { state_dir: "$TMP/local-state", audit_dir: "$TMP/local-log" }
 YAML
 
-cat > "$TMP/b.yaml" <<YAML
+cat > "$TMP/remote.yaml" <<YAML
 version: 1
-device_b:
-  tunnel_server:
-    listen: "127.0.0.1:$PORT"
-    identity: "$TMP/b-state/identity.pem"
-    idle_timeout_s: 120
-  approval: { mode: "per_request", timeout_s: 20 }
-  backends: { software: { enabled: true } }
-  discovery: { mdns_enabled: false }
-  storage: { state_dir: "$TMP/b-state", audit_dir: "$TMP/b-log" }
+listen: "127.0.0.1:$PORT"
+identity: "$TMP/remote-state/identity.pem"
+idle_timeout_s: 120
+approval: { mode: "per_request", timeout_s: 20 }
+backends: { software: { enabled: true } }
+discovery: { mdns_enabled: false }
+storage: { state_dir: "$TMP/remote-state", audit_dir: "$TMP/remote-log" }
 YAML
 
 cd "$ROOT"
-cargo build -q -p husecd -p husecctl -p husec-b
+cargo build -q -p husecd -p husecctl -p husec-remote -p husec-web-bridge
 
-echo "==> 启动设备 B"
-HUSEC_B_AUTO_APPROVE=1 "$ROOT/target/debug/husec-b" \
-    --config "$TMP/b.yaml" --state-dir "$TMP/b-state" --pair \
-    </dev/null >"$TMP/b.log" 2>&1 &
-B_PID=$!
+echo "==> 启动远程认证端"
+HUSEC_REMOTE_AUTO_APPROVE=1 "$ROOT/target/debug/husec-remote" \
+    --config "$TMP/remote.yaml" --state-dir "$TMP/remote-state" --pair \
+    </dev/null >"$TMP/remote.log" 2>&1 &
+REMOTE_PID=$!
 CODE=""
 for _ in $(seq 1 100); do
-    CODE="$(grep -oE '配对码 [0-9]{6}' "$TMP/b.log" | head -1 | grep -oE '[0-9]{6}' || true)"
+    CODE="$(grep -oE '配对码 [0-9]{6}' "$TMP/remote.log" | head -1 | grep -oE '[0-9]{6}' || true)"
     [ -n "$CODE" ] && break
     sleep 0.1
 done
-[ -n "$CODE" ] || { echo "!! 未取得配对码"; cat "$TMP/b.log"; exit 1; }
+[ -n "$CODE" ] || { echo "!! 未取得配对码"; cat "$TMP/remote.log"; exit 1; }
 echo "    配对码 $CODE"
 
-echo "==> 启动设备 A"
-RUST_LOG=debug "$ROOT/target/debug/husecd" --config "$TMP/a.yaml" \
-    --socket "$TMP/control.sock" --state-dir "$TMP/a-state" \
-    </dev/null >"$TMP/a.log" 2>&1 &
-A_PID=$!
+echo "==> 启动本地守护进程"
+RUST_LOG=debug "$ROOT/target/debug/husecd" --config "$TMP/local.yaml" \
+    --socket "$TMP/control.sock" --state-dir "$TMP/local-state" \
+    </dev/null >"$TMP/local.log" 2>&1 &
+LOCAL_PID=$!
 for _ in $(seq 1 100); do
     "$ROOT/target/debug/husecctl" --socket "$TMP/control.sock" status >/dev/null 2>&1 && break
     sleep 0.1
 done
+
+echo "==> 启动 web-bridge（普通用户）"
+"$ROOT/target/debug/husec-web-bridge" --socket "$TMP/web.sock" --identity "$TMP/local-state/identity.pem" >"$TMP/bridge.log" 2>&1 &
+BR_PID=$!
 CTL=("$ROOT/target/debug/husecctl" --socket "$TMP/control.sock")
 
 echo "==> 配对"
-"${CTL[@]}" pair --endpoint "quic://127.0.0.1:$PORT" --code "$CODE" --peer-id device-b >/dev/null
+"${CTL[@]}" pair --endpoint "quic://127.0.0.1:$PORT" --code "$CODE" --peer-id remote >/dev/null
 "${CTL[@]}" peers
 
 HID=""
@@ -184,10 +188,10 @@ print("    getAssertion ok，签名验证通过")
 os.close(fd)
 PY
 
-B_CREDS=$(sqlite3 "$TMP/b-state/authn.db" "select count(*) from credentials;")
-A_CREDS=$(sqlite3 "$TMP/a-state/authn.db" "select count(*) from credentials;" 2>/dev/null || echo 0)
-echo "==> B 凭据数=$B_CREDS，A 本地凭据数=$A_CREDS"
-[ "$B_CREDS" -ge 1 ] || { echo "!! 凭据未写到设备 B"; exit 1; }
-[ "$A_CREDS" -eq 0 ] || { echo "!! 请求走了本地回退，未走隧道"; exit 1; }
+REMOTE_CREDS=$(sqlite3 "$TMP/remote-state/authn.db" "select count(*) from credentials;")
+LOCAL_CREDS=$(sqlite3 "$TMP/local-state/authn.db" "select count(*) from credentials;" 2>/dev/null || echo 0)
+echo "==> 远程凭据数=$REMOTE_CREDS，本地凭据数=$LOCAL_CREDS"
+[ "$REMOTE_CREDS" -ge 1 ] || { echo "!! 凭据未写到远程认证端"; exit 1; }
+[ "$LOCAL_CREDS" -eq 0 ] || { echo "!! 请求走了本地回退，未走隧道"; exit 1; }
 
 echo "==> 通过"

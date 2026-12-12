@@ -3,9 +3,9 @@
 //! INV-2 / PROTOCOL.md §7.1：A 侧只允许读取命令字节、`rp.id`、`allowList[].id`，
 //! 用于路由与上下文绑定；**不得**修改 payload 任何字节，也不得据此伪造错误响应。
 
+use crate::crypto::sha256;
 use crate::ctap::cbor::{self, Value};
 use crate::ctap::status::cmd;
-use crate::crypto::sha256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -125,7 +125,10 @@ pub fn parse_lossy(raw: &[u8]) -> RequestMeta {
 
 /// B 侧严格解析：CBOR 非法返回状态码。
 pub fn parse_strict(raw: &[u8]) -> Result<RequestMeta, u8> {
-    let cmd = raw.first().copied().ok_or(crate::ctap::status::CTAP2_ERR_INVALID_CBOR)?;
+    let cmd = raw
+        .first()
+        .copied()
+        .ok_or(crate::ctap::status::CTAP2_ERR_INVALID_CBOR)?;
     let operation = Operation::from_cmd(cmd);
     let body = raw.get(1..).unwrap_or(&[]);
     if body.is_empty() {

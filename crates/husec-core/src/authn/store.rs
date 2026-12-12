@@ -169,8 +169,11 @@ impl CredentialStore for SqliteCredentialStore {
 
     fn delete(&self, cred_id: &[u8]) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁中毒".to_string())?;
-        conn.execute("DELETE FROM credentials WHERE cred_id = ?1", params![cred_id])
-            .map_err(|e| format!("删除凭据失败: {e}"))?;
+        conn.execute(
+            "DELETE FROM credentials WHERE cred_id = ?1",
+            params![cred_id],
+        )
+        .map_err(|e| format!("删除凭据失败: {e}"))?;
         Ok(())
     }
 

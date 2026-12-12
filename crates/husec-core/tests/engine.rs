@@ -14,8 +14,10 @@ fn engine() -> (SoftwareAuthenticator, tempdir::TempDir) {
     let dir = tempdir::TempDir::new();
     let db = AuthnDb::open(&dir.path().join("authn.db")).unwrap();
     let keys = SoftwareKeyStore::open(dir.path()).unwrap();
-    let mut cfg = EngineConfig::default();
-    cfg.aaguid = [0x11; 16];
+    let cfg = EngineConfig {
+        aaguid: [0x11; 16],
+        ..Default::default()
+    };
     let engine = SoftwareAuthenticator::new(
         cfg,
         Arc::new(db.credentials()),
@@ -153,7 +155,10 @@ fn engine_rejects_unknown_credential() {
 #[test]
 fn engine_requires_up() {
     let (engine, _dir) = engine();
-    let resp = engine.handle(&make_cred_request("example.com", b"c4"), &OpContext::default());
+    let resp = engine.handle(
+        &make_cred_request("example.com", b"c4"),
+        &OpContext::default(),
+    );
     assert_eq!(resp, vec![status::CTAP2_ERR_UP_REQUIRED]);
 }
 
@@ -177,7 +182,9 @@ fn engine_get_info_advertises_minimal_set() {
     let resp = engine.handle(&[0x04], &OpContext::default());
     let map = parse_response(&resp);
     let versions = cbor::map_get(&map, 1).and_then(cbor::as_array).unwrap();
-    assert!(versions.iter().any(|v| cbor::as_text(v) == Some("FIDO_2_0")));
+    assert!(versions
+        .iter()
+        .any(|v| cbor::as_text(v) == Some("FIDO_2_0")));
     assert!(cbor::map_get(&map, 6).is_some(), "必须声明 pinProtocols");
 }
 
@@ -186,7 +193,7 @@ fn audit_log_never_contains_payload() {
     let dir = tempdir::TempDir::new();
     let log = AuditLog::open(dir.path(), 1 << 20, 7).unwrap();
     log.write(
-        &husec_core::audit::AuditEvent::new("b->a", "getAssertion", "ok")
+        &husec_core::audit::AuditEvent::new("remote->local", "getAssertion", "ok")
             .peer("peer-1")
             .session(&[1u8; 16])
             .rp("example.com")
@@ -201,7 +208,10 @@ fn audit_log_never_contains_payload() {
     let text = std::fs::read_to_string(entry).unwrap();
     assert!(text.contains("\"rp_id\":\"example.com\""));
     for forbidden in ["signature", "authData", "private", "pin"] {
-        assert!(!text.contains(forbidden), "审计日志包含敏感字段: {forbidden}");
+        assert!(
+            !text.contains(forbidden),
+            "审计日志包含敏感字段: {forbidden}"
+        );
     }
 }
 

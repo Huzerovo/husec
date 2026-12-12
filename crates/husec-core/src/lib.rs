@@ -1,6 +1,6 @@
 //! RemoteFIDO 共享核心。
 //!
-//! 该 crate 同时被设备 A（Linux 守护进程）、设备 B（Linux 调试版）与 Android 端复用，
+//! 该 crate 同时被本地守护进程、远程认证端（Linux 调试版）与 Android 端复用，
 //! 不依赖任何平台 UI 或特权接口。
 //!
 //! 模块划分与 `docs/PLAN.md` §5.1 对应。

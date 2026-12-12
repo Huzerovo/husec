@@ -126,9 +126,7 @@ impl PinProtocol2 {
         let sub = cbor::map_get(body, 2)
             .and_then(cbor::as_i64)
             .ok_or(CTAP2_ERR_MISSING_PARAMETER)?;
-        let proto = cbor::map_get(body, 1)
-            .and_then(cbor::as_i64)
-            .unwrap_or(2);
+        let proto = cbor::map_get(body, 1).and_then(cbor::as_i64).unwrap_or(2);
         // 兼容 pv1 与 pv2；getInfo 仅广告 pv2，但接受 pv1 以兼容旧客户端。
         if proto != 1 && proto != 2 {
             tracing::debug!(proto, "不支持的 pinUvAuthProtocol");
@@ -177,7 +175,10 @@ impl PinProtocol2 {
         let sk = p256::SecretKey::random(&mut OsRng);
         let pk = sk.public_key();
         let point = pk.to_encoded_point(false);
-        let cose = CoseKey::es256(point.x().expect("x").to_vec(), point.y().expect("y").to_vec());
+        let cose = CoseKey::es256(
+            point.x().expect("x").to_vec(),
+            point.y().expect("y").to_vec(),
+        );
         self.key_agreement = Some(sk);
         Ok(cbor::encode_canonical(&imap(vec![(1, cose.to_value())])))
     }
@@ -223,7 +224,9 @@ impl PinProtocol2 {
         verify_pin_auth(self.proto, &shared, pin_auth, &new_pin_enc)?;
 
         let padded = decrypt_pin(self.proto, &shared, &new_pin_enc)?;
-        let pin = padded_pin_to_str(&padded).map_err(|c| { tracing::debug!(code = c, "PIN 策略校验失败"); c })?;
+        let pin = padded_pin_to_str(&padded).inspect_err(|&c| {
+            tracing::debug!(code = c, "PIN 策略校验失败");
+        })?;
         let rec = PinRecord::new(pin_hash(&pin));
         store.save(&rec).map_err(|_| CTAP1_ERR_OTHER)?;
         self.key_agreement = None;
@@ -231,7 +234,10 @@ impl PinProtocol2 {
     }
 
     fn change_pin(&mut self, store: &dyn PinStore, body: &Value) -> Result<Vec<u8>, u8> {
-        let mut rec = store.load().map_err(|_| CTAP1_ERR_OTHER)?.ok_or(CTAP2_ERR_PIN_NOT_SET)?;
+        let mut rec = store
+            .load()
+            .map_err(|_| CTAP1_ERR_OTHER)?
+            .ok_or(CTAP2_ERR_PIN_NOT_SET)?;
         let shared = self.establish_shared_secret(body)?;
         let new_pin_enc = cbor::map_get(body, 5)
             .and_then(cbor::as_bytes)
@@ -271,7 +277,10 @@ impl PinProtocol2 {
     }
 
     fn get_token(&mut self, store: &dyn PinStore, body: &Value) -> Result<Vec<u8>, u8> {
-        let mut rec = store.load().map_err(|_| CTAP1_ERR_OTHER)?.ok_or(CTAP2_ERR_PIN_NOT_SET)?;
+        let mut rec = store
+            .load()
+            .map_err(|_| CTAP1_ERR_OTHER)?
+            .ok_or(CTAP2_ERR_PIN_NOT_SET)?;
         if rec.retries == 0 {
             return Err(CTAP2_ERR_PIN_BLOCKED);
         }
@@ -313,7 +322,11 @@ impl PinProtocol2 {
     fn issue_token_with(&mut self, shared: &[u8]) -> Result<Vec<u8>, u8> {
         let mut token = vec![0u8; 32];
         OsRng.fill_bytes(&mut token);
-        let enc = aes_encrypt(self.proto, &crypto::pin_aes_key_for(self.proto, shared), &token);
+        let enc = aes_encrypt(
+            self.proto,
+            &crypto::pin_aes_key_for(self.proto, shared),
+            &token,
+        );
         self.token = Some((token, crate::util::now_unix() + TOKEN_TTL_SECS));
         self.token_proto = self.proto;
         self.key_agreement = None;
@@ -350,8 +363,12 @@ fn padded_pin_to_str(padded: &[u8]) -> Result<[u8; 64], u8> {
     if padded.len() != 64 {
         return Err(CTAP2_ERR_PIN_POLICY_VIOLATION);
     }
-    let end = padded.iter().rposition(|b| *b != 0).map(|p| p + 1).unwrap_or(0);
-    if end < PIN_MIN_LEN || end > PIN_MAX_LEN {
+    let end = padded
+        .iter()
+        .rposition(|b| *b != 0)
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    if !(PIN_MIN_LEN..=PIN_MAX_LEN).contains(&end) {
         return Err(CTAP2_ERR_PIN_POLICY_VIOLATION);
     }
     if std::str::from_utf8(&padded[..end]).is_err() {
@@ -382,14 +399,14 @@ fn decrypt_block(proto: u8, shared: &[u8], enc: &[u8]) -> Result<Vec<u8>, u8> {
     let key = crypto::pin_aes_key_for(proto, shared);
     // pv2 的密文前置 16 字节随机 IV；pv1 固定 IV=0。
     let (iv, body): ([u8; 16], &[u8]) = if proto == 2 {
-        if enc.len() < 32 || (enc.len() - 16) % 16 != 0 {
+        if enc.len() < 32 || !(enc.len() - 16).is_multiple_of(16) {
             return Err(CTAP1_ERR_INVALID_LENGTH);
         }
         let mut iv = [0u8; 16];
         iv.copy_from_slice(&enc[..16]);
         (iv, &enc[16..])
     } else {
-        if enc.is_empty() || enc.len() % 16 != 0 {
+        if enc.is_empty() || !enc.len().is_multiple_of(16) {
             return Err(CTAP1_ERR_INVALID_LENGTH);
         }
         ([0u8; 16], enc)

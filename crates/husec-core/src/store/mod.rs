@@ -86,9 +86,11 @@ impl AppStore {
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁中毒".to_string())?;
-        conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| {
-            r.get(0)
-        })
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
         .optional()
         .map_err(|e| format!("读取设置失败: {e}"))
     }
@@ -132,7 +134,9 @@ impl AppStore {
                  FROM pairings ORDER BY created_at ASC",
             )
             .map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([], row_to_pairing).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], row_to_pairing)
+            .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(|e| e.to_string())?);

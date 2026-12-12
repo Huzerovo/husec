@@ -51,7 +51,9 @@ pub fn parse_fingerprint(s: &str) -> Option<[u8; 32]> {
     let s = s.trim();
     if let Some(rest) = s.strip_prefix("base64:") {
         use base64::Engine as _;
-        let raw = base64::engine::general_purpose::STANDARD.decode(rest).ok()?;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(rest)
+            .ok()?;
         return to_arr32(&raw);
     }
     let hex_part = s.strip_prefix("sha256:").unwrap_or(s);
@@ -135,4 +137,3 @@ impl PairingWindow {
         crate::crypto::ct_eq(expect.code.as_bytes(), got.as_bytes())
     }
 }
-

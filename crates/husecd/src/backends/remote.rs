@@ -1,33 +1,38 @@
-//! 远程后端：把原始 CTAP 帧交给隧道客户端。
+//! 远程后端：经本地 socket 委托给普通用户运行的 `husec-web-bridge`。
+//!
+//! 守护进程本身不做 QUIC/TLS 与网络解析；bridge 也不持有策略或信任数据。
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use husec_core::backend::{AuthenticatorBackend, BackendCaps, BoxFuture};
 use husec_core::ctap::meta;
-use husec_core::error::{BackendError, TunnelError};
+use husec_core::error::BackendError;
 use husec_core::policy::BackendKind;
-use husec_core::tunnel::{ClientOptions, ClientSession};
-use husec_core::transport::Identity;
+use serde_json::json;
 use tokio::sync::Mutex;
 
+use crate::bridge::{BridgeError, BridgeServer};
+
 pub struct RemoteBackend {
-    identity: Arc<Identity>,
-    addr: Mutex<SocketAddr>,
+    bridge: Arc<BridgeServer>,
+    endpoint: Mutex<String>,
     peer_id: String,
     expected_fp: Mutex<Option<[u8; 32]>>,
     max_frame_payload: usize,
     connect_timeout: Duration,
     op_timeout: Duration,
-    session: Mutex<Option<ClientSession>>,
+    session_active: AtomicBool,
     cached_info: Mutex<Option<Vec<u8>>>,
 }
 
 impl RemoteBackend {
     pub fn new(
-        identity: Arc<Identity>,
-        addr: SocketAddr,
+        bridge: Arc<BridgeServer>,
+        endpoint: String,
         peer_id: String,
         expected_fp: Option<[u8; 32]>,
         max_frame_payload: usize,
@@ -35,58 +40,70 @@ impl RemoteBackend {
         op_timeout: Duration,
     ) -> Self {
         Self {
-            identity,
-            addr: Mutex::new(addr),
+            bridge,
+            endpoint: Mutex::new(endpoint),
             peer_id,
             expected_fp: Mutex::new(expected_fp),
             max_frame_payload,
             connect_timeout,
             op_timeout,
-            session: Mutex::new(None),
+            session_active: AtomicBool::new(false),
             cached_info: Mutex::new(None),
         }
     }
 
     /// 配对成功后更新对端地址与指纹。
-    pub async fn update_peer(&self, addr: SocketAddr, fp: [u8; 32]) {
-        *self.addr.lock().await = addr;
+    pub async fn update_peer(&self, endpoint: String, fp: [u8; 32]) {
+        *self.endpoint.lock().await = endpoint;
         *self.expected_fp.lock().await = Some(fp);
         self.invalidate().await;
     }
 
     pub async fn invalidate(&self) {
-        let mut guard = self.session.lock().await;
-        if let Some(s) = guard.take() {
-            s.close().await;
-        }
+        self.session_active.store(false, Ordering::SeqCst);
         *self.cached_info.lock().await = None;
+        let _ = self
+            .bridge
+            .request(
+                &json!({"cmd": "close"}),
+                Duration::from_millis(0),
+                Duration::from_secs(1),
+            )
+            .await;
     }
 
     async fn ensure_session(&self) -> Result<(), BackendError> {
-        let mut guard = self.session.lock().await;
-        if guard.is_some() {
+        if self.session_active.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let addr = *self.addr.lock().await;
-        let expected_fp = *self.expected_fp.lock().await;
-        let opts = ClientOptions {
-            expected_fp,
-            max_frame_payload: self.max_frame_payload,
-            idle_timeout: Duration::from_secs(30),
-            connect_timeout: self.connect_timeout,
-            handshake_timeout: Duration::from_secs(5),
-            caps: 0,
-            peer_id: self.peer_id.clone(),
-        };
-        match ClientSession::connect(&self.identity, addr, opts).await {
-            Ok(s) => {
-                tracing::info!(peer = %self.peer_id, "远程会话已建立");
-                *guard = Some(s);
+        let endpoint = self.endpoint.lock().await.clone();
+        let fp = *self.expected_fp.lock().await;
+        let req = json!({
+            "cmd": "session",
+            "endpoint": endpoint,
+            "peer_id": self.peer_id,
+            "fp": fp.map(hex::encode),
+            "max_frame_payload": self.max_frame_payload,
+            "idle_timeout_s": 300,
+            "connect_timeout_s": self.connect_timeout.as_secs().max(1),
+        });
+        match self
+            .bridge
+            .request(
+                &req,
+                self.connect_timeout,
+                self.connect_timeout.max(Duration::from_secs(1)),
+            )
+            .await
+        {
+            Ok(_) => {
+                self.session_active.store(true, Ordering::SeqCst);
+                tracing::info!(peer = %self.peer_id, "远程会话已通过 web-bridge 建立");
                 Ok(())
             }
             Err(e) => {
-                tracing::warn!(error = %e, "远程会话建立失败");
-                Err(map_err(e))
+                tracing::warn!(error = %e.message(), "web-bridge 建立会话失败");
+                Err(map_bridge(e))
             }
         }
     }
@@ -94,34 +111,43 @@ impl RemoteBackend {
     async fn send(&self, raw: &[u8]) -> Result<Vec<u8>, BackendError> {
         self.ensure_session().await?;
         let m = meta::parse_lossy(raw);
-        let rp = m.rp_id_hash();
-        let cid = m.credential_id_hash();
-
-        let mut guard = self.session.lock().await;
-        let Some(session) = guard.as_mut() else {
-            return Err(BackendError::Unavailable("会话丢失".into()));
+        let b64 = |h: Option<[u8; 32]>| {
+            h.map(|v| base64::engine::general_purpose::STANDARD.encode(v))
+                .unwrap_or_default()
         };
-        match session.ctap(raw, rp, cid, self.op_timeout).await {
+        let req = json!({
+            "cmd": "ctap",
+            "payload": base64::engine::general_purpose::STANDARD.encode(raw),
+            "rp_hash": b64(m.rp_id_hash()),
+            "cid_hash": b64(m.credential_id_hash()),
+            "timeout_s": self.op_timeout.as_secs().max(1),
+        });
+        match self
+            .bridge
+            .request(&req, Duration::from_millis(0), self.op_timeout)
+            .await
+        {
             Ok(v) => {
-                tracing::debug!(len = v.len(), first = v.first().copied().unwrap_or(0xFF), "隧道响应");
-                Ok(v)
+                let payload = v.get("payload").and_then(|x| x.as_str()).ok_or_else(|| {
+                    BackendError::Unavailable("web-bridge 响应缺少 payload".into())
+                })?;
+                base64::engine::general_purpose::STANDARD
+                    .decode(payload)
+                    .map_err(|e| BackendError::Unavailable(format!("响应解码失败: {e}")))
             }
             Err(e) => {
-                drop(guard);
-                self.invalidate().await;
-                Err(map_err(e))
+                self.session_active.store(false, Ordering::SeqCst);
+                Err(map_bridge(e))
             }
         }
     }
 }
 
-fn map_err(e: TunnelError) -> BackendError {
+fn map_bridge(e: BridgeError) -> BackendError {
     match e {
-        TunnelError::UserDenied
-        | TunnelError::UvRequired
-        | TunnelError::PolicyBlocked
-        | TunnelError::Cancelled => BackendError::Policy(format!("{e}")),
-        other => BackendError::Unavailable(format!("{other} ({})", other.name())),
+        BridgeError::Policy(m) => BackendError::Policy(m),
+        BridgeError::Unavailable(m) => BackendError::Unavailable(m),
+        BridgeError::Protocol(m) => BackendError::Unavailable(format!("协议错误: {m}")),
     }
 }
 
@@ -167,12 +193,20 @@ impl AuthenticatorBackend for RemoteBackend {
 
     fn cancel(&self) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
-            if let Some(s) = self.session.lock().await.as_mut() {
-                let _ = s
-                    .send_control(&husec_core::proto::ControlMessage::Cancel { reason: 1 })
-                    .await;
-            }
+            let _ = self
+                .bridge
+                .request(
+                    &json!({"cmd": "cancel"}),
+                    Duration::from_millis(0),
+                    Duration::from_secs(2),
+                )
+                .await;
             Ok(())
         })
     }
+}
+
+/// 供控制面显示的辅助：把 socket 地址转成规范 endpoint 字符串。
+pub fn endpoint_string(addr: SocketAddr) -> String {
+    format!("quic://{addr}")
 }

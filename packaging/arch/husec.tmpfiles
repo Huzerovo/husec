@@ -1,0 +1,3 @@
+d /run/husec 0755 husec husec -
+d /var/lib/husec 0700 husec husec -
+d /var/log/husec 0750 husec husec -

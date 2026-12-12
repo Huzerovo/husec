@@ -1,17 +1,17 @@
 [Unit]
-Description=RemoteFIDO 设备 B（Linux 调试版远程认证器）
+Description=RemoteFIDO 远程认证端（Linux 调试版）
 Documentation=file:/usr/share/doc/husec/README.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/husec-b --config /etc/husec-b/config.yaml
+ExecStart=/usr/bin/husec-remote --config /etc/husec/remote.yaml
 User=husec
 Group=husec
-StateDirectory=husec-b
+StateDirectory=husec-remote
 StateDirectoryMode=0700
-LogsDirectory=husec-b
+LogsDirectory=husec-remote
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
@@ -19,7 +19,7 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadWritePaths=/var/lib/husec-b /var/log/husec-b
+ReadWritePaths=/var/lib/husec-remote /var/log/husec-remote
 StandardInput=tty-force
 TTYPath=/dev/tty1
 

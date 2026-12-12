@@ -27,12 +27,16 @@ pub struct LocalApprovalRequest {
 #[derive(Debug, Clone)]
 pub struct LocalApprovalResult {
     pub allowed: bool,
+    /// 审批通道自身是否已完成 UV（仅研发用 AutoApprover 会置真）。
     pub uv: bool,
+    /// UV 是否已被审批通道验证通过；为假时由后端用 `pin` 再做一次校验。
+    pub uv_verified: bool,
     /// 软件后端 UV 所需的本地 PIN（仅在内存中传递，绝不落盘/记日志）。
     pub pin: Option<String>,
 }
 
 pub type ApprovalFuture = Pin<Box<dyn Future<Output = LocalApprovalResult> + Send + 'static>>;
+type PendingApprovalSender = oneshot::Sender<(bool, Option<String>)>;
 
 pub trait LocalApprover: Send + Sync {
     fn request(&self, req: LocalApprovalRequest) -> ApprovalFuture;
@@ -60,7 +64,14 @@ pub struct DenyApprover;
 impl LocalApprover for DenyApprover {
     fn request(&self, req: LocalApprovalRequest) -> ApprovalFuture {
         tracing::warn!(rp = %req.rp_id, "缺少本地审批通道，拒绝请求");
-        Box::pin(async { LocalApprovalResult { allowed: false, uv: false, pin: None } })
+        Box::pin(async {
+            LocalApprovalResult {
+                allowed: false,
+                uv: false,
+                uv_verified: false,
+                pin: None,
+            }
+        })
     }
 }
 
@@ -72,7 +83,14 @@ pub struct AutoApprover {
 impl LocalApprover for AutoApprover {
     fn request(&self, _req: LocalApprovalRequest) -> ApprovalFuture {
         let uv = self.uv;
-        Box::pin(async move { LocalApprovalResult { allowed: true, uv, pin: None } })
+        Box::pin(async move {
+            LocalApprovalResult {
+                allowed: true,
+                uv,
+                uv_verified: uv,
+                pin: None,
+            }
+        })
     }
 }
 
@@ -83,7 +101,7 @@ pub struct ApprovalHub {
 }
 
 struct ApprovalInner {
-    pending: Mutex<Option<(PendingApproval, oneshot::Sender<(bool, Option<String>)>)>>,
+    pending: Mutex<Option<(PendingApproval, PendingApprovalSender)>>,
     counter: AtomicU64,
 }
 
@@ -108,11 +126,7 @@ impl ApprovalHub {
     }
 
     pub fn resolve_with_pin(&self, id: u64, allow: bool, pin: Option<String>) -> bool {
-        let mut guard = self
-            .inner
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
         let matched = guard.as_ref().map(|(p, _)| p.id == id).unwrap_or(false);
         if matched {
             if let Some((_, tx)) = guard.take() {
@@ -123,22 +137,40 @@ impl ApprovalHub {
     }
 
     pub fn cancel(&self) {
-        let mut guard = self
-            .inner
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, tx)) = guard.take() {
             let _ = tx.send((false, None));
         }
     }
 
+    /// 按 ID 查询待审批项（供控制面在校验前检查 UV 要求）。
+    pub fn find(&self, id: u64) -> Option<PendingApproval> {
+        let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .map(|(_, tx)| tx.is_closed())
+            .unwrap_or(false)
+        {
+            let _ = guard.take();
+            return None;
+        }
+        guard
+            .as_ref()
+            .filter(|(p, _)| p.id == id)
+            .map(|(p, _)| p.clone())
+    }
+
     pub fn pending(&self) -> Vec<PendingApproval> {
-        let guard = self
-            .inner
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // 请求方已放弃（浏览器关闭、任务中止）时，及时清理，避免后续请求被
+        // 永久判为“操作进行中”。
+        if guard
+            .as_ref()
+            .map(|(_, tx)| tx.is_closed())
+            .unwrap_or(false)
+        {
+            let _ = guard.take();
+        }
         guard
             .as_ref()
             .map(|(p, _)| vec![p.clone()])
@@ -161,11 +193,7 @@ impl LocalApprover for ApprovalHub {
         };
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self
-                .inner
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, old)) = guard.take() {
                 let _ = old.send((false, None));
             }
@@ -187,7 +215,12 @@ impl LocalApprover for ApprovalHub {
                     let _ = guard.take();
                 }
             }
-            LocalApprovalResult { allowed, uv: false, pin }
+            LocalApprovalResult {
+                allowed,
+                uv: false,
+                uv_verified: false,
+                pin,
+            }
         })
     }
 
@@ -222,6 +255,8 @@ pub struct VirtualAuthenticator {
     fallback_order: Vec<BackendKind>,
     allow_remote_create: bool,
     require_uv: bool,
+    /// file 后端没有硬件/密码学 UV：本地审批即视为完成 UV。
+    uv_by_approval: bool,
 }
 
 impl VirtualAuthenticator {
@@ -233,6 +268,7 @@ impl VirtualAuthenticator {
         approver: Arc<dyn LocalApprover>,
         keepalive_tx: Option<mpsc::UnboundedSender<Vec<[u8; 64]>>>,
         keepalive_ms: u64,
+        uv_by_approval: bool,
     ) -> Self {
         let cfg = policy.config();
         Self {
@@ -247,6 +283,7 @@ impl VirtualAuthenticator {
             fallback_order: cfg.fallback_order,
             allow_remote_create: cfg.allow_remote_create,
             require_uv: false,
+            uv_by_approval,
         }
     }
 
@@ -269,6 +306,15 @@ impl VirtualAuthenticator {
 
     pub fn audit(&self) -> &Arc<AuditLog> {
         &self.audit
+    }
+
+    /// 消费审批前校验软件后端 PIN（仅软件/模拟后端具备本地 UV）。
+    pub fn verify_local_uv(&self, pin: &str) -> bool {
+        let kind = self.policy.active();
+        self.backends
+            .get(&kind)
+            .map(|b| b.verify_local_uv(Some(pin)))
+            .unwrap_or(false)
     }
 
     fn take_cancel(&self) -> bool {
@@ -321,12 +367,25 @@ impl VirtualAuthenticator {
             };
 
             let outcome = self
-                .dispatch(backend.clone(), kind, cid, request, &meta, selection.require_uv)
+                .dispatch(
+                    backend.clone(),
+                    kind,
+                    cid,
+                    request,
+                    &meta,
+                    selection.require_uv,
+                )
                 .await;
 
             match outcome {
                 Ok(resp) => {
-                    tracing::debug!(backend = kind.name(), op = meta.operation.name(), len = resp.len(), first = resp.first().copied().unwrap_or(0xFF), "VA 响应");
+                    tracing::debug!(
+                        backend = kind.name(),
+                        op = meta.operation.name(),
+                        len = resp.len(),
+                        first = resp.first().copied().unwrap_or(0xFF),
+                        "VA 响应"
+                    );
                     return resp;
                 }
                 Err(e) => {
@@ -382,6 +441,11 @@ impl VirtualAuthenticator {
         if matches!(kind, BackendKind::Software | BackendKind::Mock)
             && meta.operation.is_signature_op()
         {
+            // 同一认证器一次只允许一个进行中的操作：避免新请求把旧审批顶掉，
+            // 导致浏览器重试、审批 ID 不断变化。
+            if !self.approver.pending().is_empty() {
+                return Ok(status::status_only(status::CTAP2_ERR_OPERATION_PENDING));
+            }
             let req = LocalApprovalRequest {
                 id: 0,
                 rp_id: meta.rp_id.clone().unwrap_or_default(),
@@ -395,7 +459,12 @@ impl VirtualAuthenticator {
             }
             let need_uv = require_uv || meta.uv_required;
             if need_uv {
-                if !backend.verify_local_uv(res.pin.as_deref()) {
+                // AutoApprover（仅研发）可自带 UV；file 后端没有独立 UV 载体，
+                // 本地审批（用户显式 allow）即视为完成 UV；其余情况必须用 PIN 校验。
+                let verified = res.uv_verified
+                    || self.uv_by_approval
+                    || backend.verify_local_uv(res.pin.as_deref());
+                if !verified {
                     return Ok(status::status_only(status::CTAP2_ERR_UV_BLOCKED));
                 }
                 approval_ctx.uv = true;
@@ -480,5 +549,55 @@ pub fn normalize_response(resp: Result<Vec<u8>, BackendError>) -> Vec<u8> {
     match resp {
         Ok(v) => v,
         Err(e) => status::status_only(e.tunnel_error().ctap_status()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(uv_required: bool) -> LocalApprovalRequest {
+        LocalApprovalRequest {
+            id: 0,
+            rp_id: "example.com".into(),
+            operation: "makeCredential".into(),
+            uv_required,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// 审批列表中的 ID 必须能被精确解析；未匹配的 ID 不能影响现有请求。
+    #[tokio::test]
+    async fn approval_resolution_requires_matching_id() {
+        let hub = ApprovalHub::new();
+        let future = hub.request(request(true));
+
+        let pending = hub.pending();
+        assert_eq!(pending.len(), 1);
+        let id = pending[0].id;
+        assert!(pending[0].uv_required);
+        assert!(hub.find(id).is_some());
+        assert!(hub.find(id + 1000).is_none());
+
+        assert!(!hub.resolve(id + 1000, true), "错误的 ID 不应匹配");
+        assert!(!hub.pending().is_empty(), "错误的 ID 不能消费待审批项");
+
+        assert!(hub.resolve(id, true));
+        let result = future.await;
+        assert!(result.allowed);
+        // 审批队列本身不完成 UV；必须由后端用 PIN 校验。
+        assert!(!result.uv_verified);
+        assert!(hub.pending().is_empty());
+    }
+
+    /// 浏览器/任务放弃后，待审批项必须被清理，不能让后续请求一直 BUSY。
+    #[tokio::test]
+    async fn abandoned_request_is_cleaned_up() {
+        let hub = ApprovalHub::new();
+        let future = hub.request(request(false));
+        assert_eq!(hub.pending().len(), 1);
+        drop(future);
+        assert!(hub.pending().is_empty(), "已放弃的请求不应残留");
+        assert!(hub.find(1).is_none());
     }
 }

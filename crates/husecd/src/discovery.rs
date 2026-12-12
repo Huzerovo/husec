@@ -125,7 +125,7 @@ impl Discovery {
     }
 }
 
-/// 供设备 B 广播服务（TXT 仅含协议版本、实例 ID、能力位）。
+/// 供远程认证端广播服务（TXT 仅含协议版本、实例 ID、能力位）。
 pub struct Advertiser {
     daemon: Option<ServiceDaemon>,
     fullname: Option<String>,

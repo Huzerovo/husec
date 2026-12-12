@@ -17,7 +17,10 @@ scan() {
 }
 
 echo "扫描目录：$DIR"
-[ -d "$DIR" ] || { echo "目录不存在"; exit 0; }
+if [ ! -d "$DIR" ]; then
+    echo "扫描失败：目录不存在"
+    exit 2
+fi
 
 scan "BEGIN (EC |RSA |)PRIVATE KEY" "私钥 PEM"
 scan "pinHash|pin_hash|sharedSecret|shared_secret" "PIN/共享密钥字段"

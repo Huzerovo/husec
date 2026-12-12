@@ -9,7 +9,7 @@ Depends: libc6 (>= 2.31), libtss2-esys-3.0.2-0 (>= 3.2.0) | libtss2-esys-4.0.1-0
 Recommends: tpm2-tools
 Description: 跨网络 FIDO2 认证软件（设备 A 虚拟 CTAP2 认证器）
  在设备 A 上通过内核 uhid 暴露标准 CTAP2 虚拟认证器，
- 按策略路由到本地物理安全密钥、TPM 软件密钥或远程设备 B，
+ 按策略路由到本地物理安全密钥、TPM 软件密钥或远程认证端，
  远程路径使用 QUIC + TLS 1.3 的加密隧道。
  .
  本软件不声称通过 FIDO 联盟认证。

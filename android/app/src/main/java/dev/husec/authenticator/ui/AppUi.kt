@@ -182,7 +182,7 @@ private fun HomeScreen(
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("配对", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "在 Linux 设备 A 上执行：husecctl pair --endpoint quic://<本机IP>:${HusecPrefs(context).port}，并输入下方 6 位码。",
+                    "在 Linux 本地 上执行：husecctl pair --endpoint quic://<本机IP>:${HusecPrefs(context).port}，并输入下方 6 位码。",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -211,7 +211,7 @@ private fun HomeScreen(
                 Text(
                     "· 私钥保存在 Android Keystore（优先 StrongBox），签名在安全环境内完成。\n" +
                         "· 每个远程请求都会在本机请求确认；需要 UV 时由系统生物识别完成。\n" +
-                        "· 设备 A 传来的\"已批准\"标记不会被信任。\n" +
+                        "· 本地 传来的\"已批准\"标记不会被信任。\n" +
                         "· 审计仅记录 RP、操作、结果，不含签名原文。",
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -276,7 +276,7 @@ private fun PeersScreen() {
             Text("尚无已配对设备。")
             Spacer(Modifier.height(8.dp))
             Text(
-                "在设备 A 上打开配对窗口后，使用 husecctl pair 完成配对。",
+                "在本地 上打开配对窗口后，使用 husecctl pair 完成配对。",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -408,7 +408,7 @@ private fun SettingsScreen(running: Boolean) {
         Spacer(Modifier.height(16.dp))
         Text("关于", style = MaterialTheme.typography.titleSmall)
         Text(
-            "RemoteFIDO 设备 B。核心协议由 Rust 实现，密钥与签名位于 Android Keystore。\n" +
+            "RemoteFIDO 远程认证端。核心协议由 Rust 实现，密钥与签名位于 Android Keystore。\n" +
                 "本应用不声称通过 FIDO 联盟认证。",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -483,7 +483,7 @@ private fun PairingDialog() {
                 Text("对端指纹：" + item.optString("fp").take(32) + "…", fontFamily = FontFamily.Monospace)
                 Text("配对码：" + item.optString("code"))
                 Text(
-                    "请确认该指纹与设备 A 上 husecctl status 显示的本机指纹一致。",
+                    "请确认该指纹与本地 上 husecctl status 显示的本机指纹一致。",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }

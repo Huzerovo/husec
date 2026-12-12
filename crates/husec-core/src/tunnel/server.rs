@@ -1,4 +1,4 @@
-//! 隧道服务端（设备 B）。
+//! 隧道服务端（远程认证端）。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -10,14 +10,14 @@ use crate::crypto;
 use crate::ctap::meta::{self, Operation};
 use crate::ctap::status;
 use crate::error::TunnelError;
-use crate::pairing::{PairingWindow, short_fingerprint};
+use crate::pairing::{short_fingerprint, PairingWindow};
 use crate::proto::control::{ApprovalMode, ControlMessage};
 use crate::proto::frame::{Frame, FrameType};
 use crate::proto::FRAME_VERSION;
 use crate::proto::{SeqRecv, SeqSend};
 use crate::store::{AppStore, Pairing, RememberedApproval};
 use crate::tunnel::client::{random32, FrameIo};
-use crate::tunnel::provider::{ApprovalProvider, ApprovalRequest, ApprovalOutcome};
+use crate::tunnel::provider::{ApprovalOutcome, ApprovalProvider, ApprovalRequest};
 use crate::util::{now_unix, short_hex};
 
 const ZERO_SID: [u8; 16] = [0u8; 16];
@@ -44,7 +44,6 @@ struct Session<'a> {
     seq_send: SeqSend,
     seq_recv: SeqRecv,
     peer_id: String,
-    peer_fp: [u8; 32],
     /// per_session 粒度已批准的 RP。
     approved_rps: HashSet<String>,
     started: tokio::time::Instant,
@@ -109,7 +108,7 @@ async fn handle_pairing(
         // 声明的指纹必须与实际证书一致
         let _ = send_pair_result(io, false, None, None).await;
         ctx.audit.write(
-            &AuditEvent::new("b->a", "pairing", "peer_id_mismatch")
+            &AuditEvent::new("remote->local", "pairing", "peer_id_mismatch")
                 .peer(&short_fingerprint(&peer_fp))
                 .err(TunnelError::PeerIdMismatch.code()),
         );
@@ -136,7 +135,7 @@ async fn handle_pairing(
 
     let prove = io.read_timeout(Duration::from_secs(20)).await?;
     let proof_a = match ControlMessage::decode(&prove.payload)? {
-        ControlMessage::PairProve { side, proof } if side == b'A' => proof,
+        ControlMessage::PairProve { side: b'A', proof } => proof,
         _ => {
             let _ = send_pair_result(io, false, None, None).await;
             return Err(TunnelError::PairingFailed);
@@ -146,12 +145,9 @@ async fn handle_pairing(
     let mut ectx = Vec::with_capacity(64);
     ectx.extend_from_slice(&a_nonce);
     ectx.extend_from_slice(&b_nonce);
-    let pair_exporter = crate::transport::export_keying_material(
-        &conn_of(io),
-        b"EXPORTER-husec-pair-v1",
-        &ectx,
-    )
-    .ok();
+    let pair_exporter =
+        crate::transport::export_keying_material(&conn_of(io), b"EXPORTER-husec-pair-v1", &ectx)
+            .ok();
 
     // 设计上 exporter 必须可用；不可用即握手失败。
     let Some(pair_exporter) = pair_exporter else {
@@ -171,7 +167,7 @@ async fn handle_pairing(
     );
     if !crypto::ct_eq(&expect_a, &proof_a) {
         ctx.audit.write(
-            &AuditEvent::new("b->a", "pairing", "proof_failed")
+            &AuditEvent::new("remote->local", "pairing", "proof_failed")
                 .peer(&short_hex(&peer_fp[..8], 8))
                 .err(TunnelError::PairingFailed.code()),
         );
@@ -213,7 +209,7 @@ async fn handle_pairing(
     if !ok {
         let _ = send_pair_result(io, false, None, None).await;
         ctx.audit.write(
-            &AuditEvent::new("b->a", "pairing", "denied")
+            &AuditEvent::new("remote->local", "pairing", "denied")
                 .peer(&short_hex(&peer_fp[..8], 8)),
         );
         return Err(TunnelError::UserDenied);
@@ -262,9 +258,8 @@ async fn handle_pairing(
     ))
     .await?;
     ctx.pairing.close();
-    ctx.audit.write(
-        &AuditEvent::new("b->a", "pairing", "success").peer(&pairing.peer_id),
-    );
+    ctx.audit
+        .write(&AuditEvent::new("remote->local", "pairing", "success").peer(&pairing.peer_id));
     Ok(())
 }
 
@@ -304,19 +299,27 @@ async fn handle_session(
     };
     if ver != crate::PROTO_VER {
         let _ = io
-            .write(&Frame::error(ZERO_SID, 0, TunnelError::VersionMismatch, None))
+            .write(&Frame::error(
+                ZERO_SID,
+                0,
+                TunnelError::VersionMismatch,
+                None,
+            ))
             .await;
         return Err(TunnelError::VersionMismatch);
     }
 
     // 按指纹查找配对，绝不信任 A 自报的 peer_id。
-    let pairings = ctx.store.list_pairings().map_err(|_| TunnelError::Internal)?;
+    let pairings = ctx
+        .store
+        .list_pairings()
+        .map_err(|_| TunnelError::Internal)?;
     let Some(pairing) = pairings
         .into_iter()
         .find(|p| crypto::ct_eq(p.spki_sha256.as_bytes(), hex::encode(peer_fp).as_bytes()))
     else {
         ctx.audit.write(
-            &AuditEvent::new("b->a", "handshake", "unpaired")
+            &AuditEvent::new("remote->local", "handshake", "unpaired")
                 .peer(&short_hex(&peer_fp[..8], 8))
                 .err(TunnelError::PairingRequired.code()),
         );
@@ -336,9 +339,12 @@ async fn handle_session(
     let mut ectx = Vec::with_capacity(64);
     ectx.extend_from_slice(&a_nonce);
     ectx.extend_from_slice(&b_nonce);
-    let exporter =
-        crate::transport::export_keying_material(&io.connection(), b"EXPORTER-husec-tunnel-v1", &ectx)
-            .map_err(|_| TunnelError::HandshakeFailed)?;
+    let exporter = crate::transport::export_keying_material(
+        &io.connection(),
+        b"EXPORTER-husec-tunnel-v1",
+        &ectx,
+    )
+    .map_err(|_| TunnelError::HandshakeFailed)?;
     let (session_id, auth_tag) = crypto::derive_session_binding(&exporter);
 
     io.write(&Frame::control(
@@ -393,20 +399,17 @@ async fn handle_session(
             r
         },
         peer_id: pairing.peer_id.clone(),
-        peer_fp,
         approved_rps: HashSet::new(),
         started: tokio::time::Instant::now(),
     };
 
     ctx.store.touch_pairing(&session.peer_id, now_unix()).ok();
-    ctx.audit.write(
-        &AuditEvent::new("b->a", "session", "established").peer(&session.peer_id),
-    );
+    ctx.audit
+        .write(&AuditEvent::new("remote->local", "session", "established").peer(&session.peer_id));
 
     let result = session_loop(&mut session, ctx, &pairing).await;
-    ctx.audit.write(
-        &AuditEvent::new("b->a", "session", "closed").peer(&session.peer_id),
-    );
+    ctx.audit
+        .write(&AuditEvent::new("remote->local", "session", "closed").peer(&session.peer_id));
     result
 }
 
@@ -417,9 +420,8 @@ async fn session_loop(
 ) -> Result<(), TunnelError> {
     loop {
         if s.started.elapsed() > ctx.session_max {
-            let _ = s
-                .io
-                .write(&Frame::error(
+            let _ =
+                s.io.write(&Frame::error(
                     s.sid(),
                     s.seq_send.take(),
                     TunnelError::SessionExpired,
@@ -441,7 +443,8 @@ async fn session_loop(
             }
             FrameType::Control => match ControlMessage::decode(&frame.payload)? {
                 ControlMessage::Ping { nonce } => {
-                    let f = Frame::control(s.sid(), s.seq_send.take(), &ControlMessage::Pong { nonce });
+                    let f =
+                        Frame::control(s.sid(), s.seq_send.take(), &ControlMessage::Pong { nonce });
                     s.io.write(&f).await?;
                 }
                 ControlMessage::Close { .. } => return Ok(()),
@@ -482,15 +485,14 @@ async fn handle_data(
     let cred_hash = meta.credential_id_hash();
     if frame.header.rp_id_hash != rp_hash || frame.header.cred_id_hash != cred_hash {
         ctx.audit.write(
-            &AuditEvent::new("b->a", meta.operation.name(), "context_mismatch")
+            &AuditEvent::new("remote->local", meta.operation.name(), "context_mismatch")
                 .peer(&s.peer_id)
                 .session(&s.session_id)
                 .rp(meta.rp_id.as_deref().unwrap_or(""))
                 .err(TunnelError::ContextMismatch.code()),
         );
-        let _ = s
-            .io
-            .write(&Frame::error(
+        let _ =
+            s.io.write(&Frame::error(
                 s.sid(),
                 s.seq_send.take(),
                 TunnelError::ContextMismatch,
@@ -505,11 +507,15 @@ async fn handle_data(
         if let Ok(Some(cred)) = ctx.authn.credentials().get(cid) {
             if !cred.rp_id.eq_ignore_ascii_case(rp) {
                 ctx.audit.write(
-                    &AuditEvent::new("b->a", meta.operation.name(), "credential_rp_mismatch")
-                        .peer(&s.peer_id)
-                        .session(&s.session_id)
-                        .rp(rp)
-                        .err(TunnelError::PolicyBlocked.code()),
+                    &AuditEvent::new(
+                        "remote->local",
+                        meta.operation.name(),
+                        "credential_rp_mismatch",
+                    )
+                    .peer(&s.peer_id)
+                    .session(&s.session_id)
+                    .rp(rp)
+                    .err(TunnelError::PolicyBlocked.code()),
                 );
                 return respond_status(s, &frame, status::CTAP2_ERR_NO_CREDENTIALS).await;
             }
@@ -543,9 +549,8 @@ async fn handle_data(
                 timeout: ctx.approval_timeout,
                 granularity: ctx.approval_mode,
             };
-            let _ = s
-                .io
-                .write(&Frame::control(
+            let _ =
+                s.io.write(&Frame::control(
                     s.sid(),
                     s.seq_send.take(),
                     &ControlMessage::AuthRequired {
@@ -554,14 +559,17 @@ async fn handle_data(
                     },
                 ))
                 .await;
-            let _ = s
-                .io
-                .write(&Frame::control(
+            let _ =
+                s.io.write(&Frame::control(
                     s.sid(),
                     s.seq_send.take(),
                     &ControlMessage::ApprovalRequest {
                         rp_id: rp_id.clone(),
-                        op: if meta.operation == Operation::MakeCredential { 1 } else { 2 },
+                        op: if meta.operation == Operation::MakeCredential {
+                            1
+                        } else {
+                            2
+                        },
                         granularity: ctx.approval_mode.code(),
                         expires_at: now_unix() + ctx.approval_timeout.as_secs(),
                     },
@@ -570,9 +578,8 @@ async fn handle_data(
 
             let outcome = wait_approval(s, ctx, req_ctx).await;
             if !outcome.allowed {
-                let _ = s
-                    .io
-                    .write(&Frame::control(
+                let _ =
+                    s.io.write(&Frame::control(
                         s.sid(),
                         s.seq_send.take(),
                         &ControlMessage::ApprovalResult {
@@ -582,7 +589,7 @@ async fn handle_data(
                     ))
                     .await;
                 ctx.audit.write(
-                    &AuditEvent::new("b->a", meta.operation.name(), "denied")
+                    &AuditEvent::new("remote->local", meta.operation.name(), "denied")
                         .peer(&s.peer_id)
                         .session(&s.session_id)
                         .rp(&rp_id)
@@ -604,9 +611,8 @@ async fn handle_data(
                     expires_at: now_unix() + ctx.remember_ttl_s,
                 });
             }
-            let _ = s
-                .io
-                .write(&Frame::control(
+            let _ =
+                s.io.write(&Frame::control(
                     s.sid(),
                     s.seq_send.take(),
                     &ControlMessage::ApprovalResult {
@@ -660,7 +666,7 @@ async fn handle_data(
     // CTAP2 响应：成功为 `0x00 || CBOR`，失败为单字节非零状态码。
     let ok = response.first().copied() == Some(0x00);
     let ev = AuditEvent::new(
-        "b->a",
+        "remote->local",
         meta.operation.name(),
         if ok { "ok" } else { "ctap_error" },
     )
